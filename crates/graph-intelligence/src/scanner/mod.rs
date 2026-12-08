@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod code;
 pub mod docs;
 pub mod git;
