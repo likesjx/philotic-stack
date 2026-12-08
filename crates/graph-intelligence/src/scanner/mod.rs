@@ -30,6 +30,34 @@ pub struct ScanResult {
     pub docs: usize,
     pub commits: usize,
     pub branches: usize,
+    /// Doc-scan nodes whose source file or row is gone: kept, flagged
+    /// `source_missing`. A doc scan never deletes a node.
+    pub ledger_marked_missing: usize,
+    /// Ids not written because another source holds them (an earlier file or
+    /// row in this scan, or the file the node is bound to).
+    pub id_collisions: Vec<String>,
+    /// `id.field` kept as stored because it was changed in the graph since
+    /// the scan last wrote it.
+    pub field_conflicts: Vec<String>,
+    /// docs/task.md rows with an ambiguous identity, not written.
+    pub ambiguous_task_rows: Vec<String>,
+    /// Old positional task.md ids linked to their stable successor.
+    pub legacy_task_ids_mapped: usize,
+    /// Old positional task.md ids with no single matching row, left untouched.
+    pub legacy_task_ids_unresolved: Vec<String>,
+    /// Code nodes of the scanned worktree no longer in the source: kept,
+    /// flagged `source_missing`.
+    pub code_nodes_marked_missing: usize,
+    /// Branch and worktree nodes no longer in git: kept, flagged.
+    pub git_nodes_marked_missing: usize,
+    /// Scanner edges no longer derived from any source: kept, flagged.
+    pub scan_edges_marked_missing: usize,
+    /// Edges without the scan tag (authored, or scanner edges written before
+    /// tagging, which can't be told apart). Report only: a scan never
+    /// changes or removes them.
+    pub untagged_edges_kept: usize,
+    /// Those edges, as `source -relation-> target`.
+    pub untagged_edges: Vec<String>,
     pub duration_ms: u64,
 }
 
@@ -37,12 +65,10 @@ pub struct ScanResult {
 pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> Result<ScanResult> {
     let start = Instant::now();
 
-    // Scans are destructive (delete + reinsert); hold embeddings aside so
-    // semantic-search state survives nodes being recreated (DEF-066).
-    let embedding_snapshot = engine.snapshot_embeddings().unwrap_or_default();
-
-    // Clear existing data for this worktree before re-scanning
-    engine.clear_worktree(&config.worktree)?;
+    // A scan deletes nothing. Every scanner writes through the protected
+    // upserts, and whatever this scan no longer sees is flagged
+    // source_missing at the end. Embeddings are never touched by an upsert.
+    engine.begin_scan();
 
     // 1. Scan Rust code
     let mut total_crates = 0;
@@ -67,7 +93,8 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
     }
 
     // 2. Scan docs
-    let docs_count = docs::scan_docs(root, engine)?;
+    let doc_report = docs::scan_docs(root, engine)?;
+    let docs_count = doc_report.docs;
 
     // 3. Scan git
     let git_path = root.join(&config.git_repo);
@@ -92,7 +119,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
             .unwrap_or_else(|| "PhiloticStack".to_string());
         let system_id = format!("system:{}", system_name);
 
-        engine.upsert_node(&Node {
+        engine.upsert_scanned_node(&Node {
             id: system_id.clone(),
             kind: NodeKind::Component,
             name: system_name.clone(),
@@ -119,7 +146,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         // Link system to all crates
         let crates = engine.query_nodes(Some(NodeKind::Crate), None)?;
         for c in &crates {
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: system_id.clone(),
                 target_id: c.id.clone(),
                 relation: EdgeRelation::Contains,
@@ -131,7 +158,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         // Link system to all domains
         let domains = engine.query_nodes(Some(NodeKind::Domain), None)?;
         for d in &domains {
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: system_id.clone(),
                 target_id: d.id.clone(),
                 relation: EdgeRelation::Governs,
@@ -159,6 +186,44 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         }
     }
 
+    // Flag what this scan no longer sees instead of deleting it: code nodes
+    // of the scanned worktree, git branches and worktrees, and scanner edges.
+    let tracker = engine.end_scan();
+    let now = Utc::now();
+    let none = std::collections::HashSet::new();
+    let (code_marked, _) = engine.mark_unseen_nodes(
+        "worktree = ?1 AND kind IN ('crate','module','type','function','impl_block','test')",
+        &config.worktree,
+        &tracker.nodes,
+        &none,
+        now,
+    )?;
+    let (git_marked, _) = engine.mark_unseen_nodes(
+        "worktree = ?1 AND kind IN ('branch','worktree')",
+        "",
+        &tracker.nodes,
+        &none,
+        now,
+    )?;
+    let edges_marked = engine.mark_unseen_scan_edges(
+        "worktree = ?1 OR worktree = ''",
+        &config.worktree,
+        &tracker.edges,
+        now,
+    )?;
+    let untagged_edges = engine.list_untagged_edges(usize::MAX)?;
+    if !untagged_edges.is_empty() {
+        eprintln!(
+            "[scan] {} edges have no scan tag (authored, or scanner edges from before tagging); report only, never changed",
+            untagged_edges.len()
+        );
+    }
+    if code_marked + git_marked + edges_marked > 0 {
+        eprintln!(
+            "[scan] no longer in the source (kept, flagged source_missing): {code_marked} code nodes, {git_marked} branches/worktrees, {edges_marked} scanner edges"
+        );
+    }
+
     let result = ScanResult {
         crates: total_crates,
         modules: total_modules,
@@ -169,13 +234,19 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         docs: docs_count,
         commits,
         branches,
+        ledger_marked_missing: doc_report.ledger_marked_missing,
+        id_collisions: doc_report.id_collisions,
+        field_conflicts: tracker.field_conflicts,
+        code_nodes_marked_missing: code_marked,
+        git_nodes_marked_missing: git_marked,
+        scan_edges_marked_missing: edges_marked,
+        ambiguous_task_rows: doc_report.ambiguous_task_rows,
+        legacy_task_ids_mapped: doc_report.legacy_task_ids_mapped,
+        legacy_task_ids_unresolved: doc_report.legacy_task_ids_unresolved,
+        untagged_edges_kept: untagged_edges.len(),
+        untagged_edges,
         duration_ms: duration.as_millis() as u64,
     };
-
-    let restored = engine.restore_embeddings(&embedding_snapshot).unwrap_or(0);
-    if restored > 0 {
-        eprintln!("[scan] restored {} embeddings across rescan", restored);
-    }
 
     // Record scan completion so freshness is observable (surfaced as last_scan in /api/status)
     let _ = engine.record_mutation(&crate::schema::Mutation {

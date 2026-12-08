@@ -3,6 +3,28 @@ use rusqlite::{params, Connection, Transaction};
 use tracing::warn;
 
 use crate::schema::*;
+use chrono::{DateTime, Utc};
+
+/// Ledger node kinds: graph-owned work state (who owns what, its status, the
+/// decisions behind it). No scan deletes any node, of these kinds or any
+/// other; a node whose source is gone is flagged `source_missing` instead.
+pub const LEDGER_KINDS: &[NodeKind] = &[
+    NodeKind::Proposal,
+    NodeKind::Seam,
+    NodeKind::Task,
+    NodeKind::Decision,
+    NodeKind::Session,
+    NodeKind::Workstream,
+    NodeKind::Agent,
+];
+
+/// Every node kind the doc scan writes. None of them is ever deleted by a
+/// scan; see [`GraphEngine::mark_ledger_sources`].
+pub const DOC_SCAN_KINDS_SQL: &str = "'proposal','seam','task','document','domain','skill','sver'";
+
+/// `origin` property the doc scanner puts on the edges it derives from
+/// frontmatter, so a rescan can tell them from edges agents wrote.
+pub const SCAN_EDGE_ORIGIN: &str = "scan";
 
 /// One stored embedding, snapshotted before a destructive rescan.
 pub struct EmbeddingSnapshotRow {
@@ -16,6 +38,39 @@ pub struct EmbeddingSnapshotRow {
 
 pub struct GraphEngine {
     conn: Connection,
+    /// What the current scan wrote, so the scan can flag what it no longer
+    /// sees instead of deleting it. `None` outside a scan.
+    scan: std::cell::RefCell<Option<ScanTracker>>,
+}
+
+/// Everything one scan wrote: nodes, scanner edges and the fields it left
+/// alone because they were changed in the graph.
+#[derive(Debug, Default)]
+pub struct ScanTracker {
+    pub nodes: std::collections::HashSet<String>,
+    pub edges: std::collections::HashSet<(String, String, String)>,
+    pub field_conflicts: Vec<String>,
+}
+
+/// Property on a scanned node holding a short hash of each value the scan
+/// last wrote (`@name`, `@kind`, `@file_path`, `@worktree` for the columns),
+/// so the next scan can tell a value the source still owns from one written
+/// in the graph since.
+pub const SCAN_BASELINE_KEY: &str = "scan_baseline";
+
+fn value_hash(value: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))[..16].to_string()
+}
+
+fn is_missing_value(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(s) => s.trim().is_empty(),
+        serde_json::Value::Array(items) => items.is_empty(),
+        serde_json::Value::Object(map) => map.is_empty(),
+        _ => false,
+    }
 }
 
 /// Turn free text into a literal FTS5 MATCH query (DEF-198).
@@ -94,7 +149,10 @@ impl GraphEngine {
     pub fn open(path: &str) -> Result<Self> {
         let conn = Connection::open(path).context("Failed to open graph database")?;
         conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")?;
-        let engine = Self { conn };
+        let engine = Self {
+            conn,
+            scan: std::cell::RefCell::new(None),
+        };
         engine.init_schema()?;
         Ok(engine)
     }
@@ -227,10 +285,8 @@ impl GraphEngine {
     ///
     /// Known remaining gap (filed as DEF-199, deliberately NOT attempted
     /// here): a rowid already in the index is left as-is, so a renamed node's
-    /// old text stays searchable until `clear_worktree`'s next full rescan
-    /// deletes the `nodes` row — and even that leaves an orphaned `nodes_fts`
-    /// entry behind, since `clear_worktree` never touches the fts tables
-    /// either. A delete-then-reinsert sync (SQLite's documented pattern for
+    /// old text stays searchable (scans no longer delete `nodes` rows, so
+    /// nothing prunes it). A delete-then-reinsert sync (SQLite's documented pattern for
     /// external-content fts5 tables) reproducibly raised "database disk image
     /// is malformed" against this crate's bundled SQLite even in the
     /// simplest single-row case — a deeper, separate problem than the one
@@ -458,6 +514,114 @@ impl GraphEngine {
             ],
         )?;
         Ok(())
+    }
+
+    /// Upsert an edge a scanner derived from source files.
+    ///
+    /// The edge is tagged `origin = "scan"`. If an edge with the same source,
+    /// target and relation already exists without that tag, it was authored in
+    /// the graph (or predates tagging) and is left exactly as it is: a scan
+    /// never rewrites or claims an authored link. On a tagged edge the scanner
+    /// replaces only the keys it wrote last time (listed in `scan_keys`), so
+    /// keys added in the graph survive, and the `source_missing` flag clears.
+    pub fn upsert_scan_edge(&self, edge: &Edge) -> Result<()> {
+        let relation = edge.relation.as_str();
+        if let Some(tracker) = self.scan.borrow_mut().as_mut() {
+            tracker.edges.insert((
+                edge.source_id.clone(),
+                edge.target_id.clone(),
+                relation.to_string(),
+            ));
+        }
+        let scanned = match &edge.properties {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        let existing: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT properties FROM edges \
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+                params![edge.source_id, edge.target_id, relation],
+                |row| row.get(0),
+            )
+            .ok();
+        let mut props = match &existing {
+            None => serde_json::Map::new(),
+            Some(raw) => {
+                let props: serde_json::Map<String, serde_json::Value> =
+                    serde_json::from_str(raw).unwrap_or_default();
+                if props.get("origin").and_then(|v| v.as_str()) != Some(SCAN_EDGE_ORIGIN) {
+                    return Ok(());
+                }
+                props
+            }
+        };
+        let old_keys: Vec<String> = props
+            .get("scan_keys")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|k| k.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for key in old_keys {
+            props.remove(&key);
+        }
+        props.remove("source_missing");
+        props.remove("source_missing_since");
+        let mut keys: Vec<serde_json::Value> = Vec::new();
+        for (key, value) in scanned {
+            if matches!(key.as_str(), "origin" | "scan_keys") {
+                continue;
+            }
+            keys.push(key.clone().into());
+            props.insert(key, value);
+        }
+        props.insert("origin".into(), SCAN_EDGE_ORIGIN.into());
+        props.insert("scan_keys".into(), keys.into());
+        let props = serde_json::Value::Object(props).to_string();
+        if existing.is_some() {
+            self.conn.execute(
+                "UPDATE edges SET properties = ?4, worktree = ?5 \
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+                params![
+                    edge.source_id,
+                    edge.target_id,
+                    relation,
+                    props,
+                    edge.worktree
+                ],
+            )?;
+        } else {
+            self.conn.execute(
+                "INSERT INTO edges (source_id, target_id, relation, properties, worktree) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    edge.source_id,
+                    edge.target_id,
+                    relation,
+                    props,
+                    edge.worktree
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Edges a scan will never clear because they lack the scan tag: links
+    /// authored in the graph plus scanner edges written before tagging.
+    pub fn count_untagged_edges(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM edges WHERE json_extract(properties, '$.origin') IS NULL \
+                 OR json_extract(properties, '$.origin') != '{SCAN_EDGE_ORIGIN}'"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n as usize)
     }
 
     pub fn get_edges_from(&self, node_id: &str) -> Result<Vec<Edge>> {
@@ -763,74 +927,329 @@ impl GraphEngine {
         Ok(restored)
     }
 
-    pub fn clear_worktree(&self, worktree: &str) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM snippets WHERE node_id IN (SELECT id FROM nodes WHERE worktree = ?1)",
-            params![worktree],
-        )?;
-        self.conn
-            .execute("DELETE FROM edges WHERE worktree = ?1", params![worktree])?;
-        self.conn
-            .execute("DELETE FROM nodes WHERE worktree = ?1", params![worktree])?;
-        Ok(())
+    /// Start recording what a scan writes. Returns false when a scan is
+    /// already being recorded (a nested scanner), in which case the outer
+    /// caller finishes it.
+    pub fn begin_scan(&self) -> bool {
+        let mut scan = self.scan.borrow_mut();
+        if scan.is_some() {
+            return false;
+        }
+        *scan = Some(ScanTracker::default());
+        true
     }
 
-    /// Clear all worktree/branch nodes before a git rescan so pruned checkouts
-    /// don't persist as ghost nodes across scans.
-    pub fn clear_git_topology_nodes(&self) -> Result<()> {
-        let kinds = "'worktree','branch'";
-        self.conn.execute(
-            &format!(
-                "DELETE FROM edges WHERE source_id IN (SELECT id FROM nodes WHERE kind IN ({kinds})) \
-                 OR target_id IN (SELECT id FROM nodes WHERE kind IN ({kinds}))"
-            ),
-            [],
-        )?;
-        self.conn
-            .execute(&format!("DELETE FROM nodes WHERE kind IN ({kinds})"), [])?;
-        Ok(())
+    /// Stop recording and hand back what the scan wrote.
+    pub fn end_scan(&self) -> ScanTracker {
+        self.scan.borrow_mut().take().unwrap_or_default()
     }
 
-    /// Clear all scanner-created doc nodes (worktree='', doc-like kinds).
-    /// Called before doc rescan to prevent ghost nodes from renamed/deleted files.
-    /// Preserves agent-created nodes (decisions, sessions, workstreams, test runs).
+    /// Ids of nodes written so far in the current scan.
+    pub fn scan_seen_nodes(&self) -> std::collections::HashSet<String> {
+        self.scan
+            .borrow()
+            .as_ref()
+            .map(|t| t.nodes.clone())
+            .unwrap_or_default()
+    }
+
+    /// Write a node a scanner derived from a source, without overwriting
+    /// anything the source does not own.
     ///
-    /// Only nodes materialized FROM a file are cleared. A doc-kind node with no
-    /// `file_path` was authored directly in the graph (`graph_create_node`) and is
-    /// not reproducible from disk — the rebuild loop is driven by the on-disk
-    /// `md_files` list, so deleting it here would destroy it permanently and
-    /// silently on the next scan. The graph is the source of truth for such nodes.
-    pub fn clear_scanned_doc_nodes(&self) -> Result<()> {
-        let doc_kinds = "'proposal','domain','seam','task','document','skill','sver'";
-        // File-backed doc nodes only; see the doc comment above.
-        let scanned_doc_nodes = format!(
-            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({doc_kinds}) \
-             AND file_path IS NOT NULL AND file_path != ''"
+    /// Each column (`name`, `kind`, `file_path`, `worktree`) and each scanned
+    /// property is written only when the stored value is absent, already
+    /// equal, or still the value the scan last wrote (tracked in
+    /// [`SCAN_BASELINE_KEY`]). A value changed in the graph since is kept and
+    /// returned as a conflict (`id.field`). Properties the scanner does not
+    /// emit, `created_at` and embeddings are never touched, and an empty
+    /// scanned value never blanks a stored one. Nothing is ever removed.
+    pub fn upsert_scanned_node(&self, node: &Node) -> Result<Vec<String>> {
+        let existing = self.get_node(&node.id)?;
+        let mut props = existing
+            .as_ref()
+            .and_then(|n| n.properties.as_object().cloned())
+            .unwrap_or_default();
+        let mut baseline = props
+            .get(SCAN_BASELINE_KEY)
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        let mut conflicts = Vec::new();
+
+        let mut decide = |key: &str,
+                          stored: Option<serde_json::Value>,
+                          scanned: &serde_json::Value|
+         -> Option<serde_json::Value> {
+            let stored = stored.filter(|v| !v.is_null());
+            if is_missing_value(scanned) {
+                return stored.is_none().then(|| scanned.clone());
+            }
+            let new_hash = value_hash(scanned);
+            let outcome = match &stored {
+                None => Some(scanned.clone()),
+                Some(current) if value_hash(current) == new_hash => None,
+                Some(current)
+                    if baseline.get(key).and_then(|h| h.as_str())
+                        == Some(value_hash(current).as_str()) =>
+                {
+                    Some(scanned.clone())
+                }
+                Some(_) => {
+                    conflicts.push(format!("{}.{}", node.id, key));
+                    return None;
+                }
+            };
+            baseline.insert(key.to_string(), new_hash.into());
+            outcome
+        };
+
+        let stored_col = |f: fn(&Node) -> Option<serde_json::Value>| existing.as_ref().and_then(f);
+        let name = match decide(
+            "@name",
+            stored_col(|n| Some(n.name.clone().into())),
+            &node.name.clone().into(),
+        ) {
+            Some(_) => node.name.clone(),
+            None => existing
+                .as_ref()
+                .map(|n| n.name.clone())
+                .unwrap_or_else(|| node.name.clone()),
+        };
+        let kind = match decide(
+            "@kind",
+            stored_col(|n| Some(n.kind.as_str().into())),
+            &node.kind.as_str().into(),
+        ) {
+            Some(_) => node.kind,
+            None => existing.as_ref().map(|n| n.kind).unwrap_or(node.kind),
+        };
+        let scanned_path = node
+            .file_path
+            .clone()
+            .map(serde_json::Value::from)
+            .unwrap_or(serde_json::Value::Null);
+        let file_path = match decide(
+            "@file_path",
+            stored_col(|n| n.file_path.clone().map(Into::into)),
+            &scanned_path,
+        ) {
+            Some(_) => node.file_path.clone(),
+            None => existing
+                .as_ref()
+                .and_then(|n| n.file_path.clone())
+                .or_else(|| node.file_path.clone()),
+        };
+        let worktree = match decide(
+            "@worktree",
+            stored_col(|n| Some(n.worktree.clone().into())),
+            &node.worktree.clone().into(),
+        ) {
+            Some(_) => node.worktree.clone(),
+            None => existing
+                .as_ref()
+                .map(|n| n.worktree.clone())
+                .unwrap_or_else(|| node.worktree.clone()),
+        };
+        let empty = serde_json::Map::new();
+        let scanned = node.properties.as_object().unwrap_or(&empty);
+        for (key, value) in scanned {
+            if key == SCAN_BASELINE_KEY {
+                continue;
+            }
+            if let Some(v) = decide(key, props.get(key).cloned(), value) {
+                props.insert(key.clone(), v);
+            }
+        }
+        // A key the scanner wrote before and no longer emits: drop it only if
+        // it still holds exactly what the scan wrote; otherwise it now belongs
+        // to the graph and stays.
+        let dropped: Vec<String> = baseline
+            .keys()
+            .filter(|k| !k.starts_with('@') && !scanned.contains_key(*k))
+            .cloned()
+            .collect();
+        for key in dropped {
+            let owned = baseline
+                .remove(&key)
+                .and_then(|h| h.as_str().map(String::from));
+            if props.get(&key).map(value_hash) == owned {
+                props.remove(&key);
+            }
+        }
+        props.insert(
+            SCAN_BASELINE_KEY.into(),
+            serde_json::Value::Object(baseline),
         );
-        // Preserve links owned by every graph-authored node kind, including
-        // decisions, sessions and workstreams. These links cannot be rebuilt
-        // from a scanned document even when their target is file-backed.
-        let authored_nodes = "SELECT id FROM nodes WHERE worktree = '' \
-             AND (file_path IS NULL OR file_path = '')";
-        // Scanner-derived edges originate from a doc file's frontmatter and are
-        // recreated by the rebuild. Edges whose SOURCE is a graph-authored node
-        // are not declared in any file, so nothing would recreate them.
-        self.conn.execute(
+
+        self.upsert_node(&Node {
+            id: node.id.clone(),
+            kind,
+            name,
+            properties: serde_json::Value::Object(props),
+            file_path,
+            worktree,
+            created_at: existing
+                .as_ref()
+                .map(|n| n.created_at)
+                .unwrap_or(node.created_at),
+            embedding: node.embedding.clone(),
+            embedding_model: node.embedding_model.clone(),
+            embedding_dims: node.embedding_dims,
+            embedding_updated: node.embedding_updated,
+            embedding_hash: node.embedding_hash.clone(),
+            updated_at: node.updated_at,
+        })?;
+        if let Some(tracker) = self.scan.borrow_mut().as_mut() {
+            tracker.nodes.insert(node.id.clone());
+            tracker.field_conflicts.extend(conflicts.iter().cloned());
+        }
+        Ok(conflicts)
+    }
+
+    /// Flag nodes matching `filter` (SQL over `nodes`, with `?1` bound to
+    /// `param`) that the scan did not see: `source_missing = true` and
+    /// `source_missing_since` (kept from the first time). Seen nodes lose the
+    /// flag. Ids in `hold` are left exactly as they are. Only those two keys
+    /// and `updated_at` are written; nothing is deleted.
+    /// Returns (newly marked, cleared).
+    pub fn mark_unseen_nodes(
+        &self,
+        filter: &str,
+        param: &str,
+        seen: &std::collections::HashSet<String>,
+        hold: &std::collections::HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, usize)> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT id, properties FROM nodes WHERE {filter}"))?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map(params![param], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+
+        let (mut marked, mut cleared) = (0, 0);
+        for (id, raw) in rows {
+            if hold.contains(&id) {
+                continue;
+            }
+            let mut props: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&raw).unwrap_or_default();
+            let flagged = props
+                .get("source_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let changed = if seen.contains(&id) {
+                let had = props.remove("source_missing").is_some();
+                let had_since = props.remove("source_missing_since").is_some();
+                if had || had_since {
+                    cleared += 1;
+                }
+                had || had_since
+            } else if !flagged {
+                props.insert("source_missing".into(), serde_json::Value::Bool(true));
+                props
+                    .entry("source_missing_since")
+                    .or_insert_with(|| serde_json::Value::String(now.to_rfc3339()));
+                marked += 1;
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.conn.execute(
+                    "UPDATE nodes SET properties = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![
+                        id,
+                        serde_json::Value::Object(props).to_string(),
+                        now.to_rfc3339()
+                    ],
+                )?;
+                self.sync_node_fts(&id);
+            }
+        }
+        Ok((marked, cleared))
+    }
+
+    /// After a doc scan: flag file-backed doc-scan nodes the scan did not see.
+    /// See [`Self::mark_unseen_nodes`].
+    pub fn mark_ledger_sources(
+        &self,
+        seen: &std::collections::HashSet<String>,
+        hold: &std::collections::HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, usize)> {
+        self.mark_unseen_nodes(
             &format!(
-                "DELETE FROM edges WHERE (source_id IN ({scanned_doc_nodes}) \
-                 OR target_id IN ({scanned_doc_nodes})) \
-                 AND source_id NOT IN ({authored_nodes})"
-            ),
-            [],
-        )?;
-        self.conn.execute(
-            &format!(
-                "DELETE FROM nodes WHERE worktree = '' AND kind IN ({doc_kinds}) \
+                "worktree = ?1 AND kind IN ({DOC_SCAN_KINDS_SQL}) \
                  AND file_path IS NOT NULL AND file_path != ''"
             ),
-            [],
-        )?;
-        Ok(())
+            "",
+            seen,
+            hold,
+            now,
+        )
+    }
+
+    /// Flag scanner edges (origin=scan) matching `filter` (SQL over `edges`,
+    /// `?1` bound to `param`) that the scan did not write again:
+    /// `source_missing = true` and `source_missing_since`. Nothing is deleted;
+    /// an edge written again loses the flag in [`Self::upsert_scan_edge`].
+    /// Returns how many were newly flagged.
+    pub fn mark_unseen_scan_edges(
+        &self,
+        filter: &str,
+        param: &str,
+        seen: &std::collections::HashSet<(String, String, String)>,
+        now: DateTime<Utc>,
+    ) -> Result<usize> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT source_id, target_id, relation FROM edges \
+             WHERE json_extract(properties, '$.origin') = '{SCAN_EDGE_ORIGIN}' \
+             AND json_extract(properties, '$.source_missing') IS NULL AND ({filter})"
+        ))?;
+        let rows: Vec<(String, String, String)> = stmt
+            .query_map(params![param], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+        let mut marked = 0;
+        for key in rows {
+            if seen.contains(&key) {
+                continue;
+            }
+            self.conn.execute(
+                "UPDATE edges SET properties = json_set(properties, \
+                 '$.source_missing', json('true'), '$.source_missing_since', ?4) \
+                 WHERE source_id = ?1 AND target_id = ?2 AND relation = ?3",
+                params![key.0, key.1, key.2, now.to_rfc3339()],
+            )?;
+            marked += 1;
+        }
+        Ok(marked)
+    }
+
+    /// Edges without the scan tag, for the report: links authored in the
+    /// graph plus scanner edges written before tagging, which can't be told
+    /// apart. Scans never change or remove them.
+    pub fn list_untagged_edges(&self, limit: usize) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT source_id, relation, target_id FROM edges \
+             WHERE json_extract(properties, '$.origin') IS NULL \
+             OR json_extract(properties, '$.origin') != '{SCAN_EDGE_ORIGIN}' \
+             ORDER BY source_id, relation, target_id LIMIT ?1"
+        ))?;
+        let rows = stmt
+            .query_map(params![limit as i64], |row| {
+                Ok(format!(
+                    "{} -{}-> {}",
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?
+                ))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        Ok(rows)
     }
 
     pub fn transaction<F, T>(&mut self, f: F) -> Result<T>
@@ -1585,12 +2004,12 @@ mod tests {
     }
 
     #[test]
-    fn embeddings_survive_destructive_rescan() {
+    fn embeddings_survive_a_scanned_upsert() {
         let engine = GraphEngine::open(":memory:").unwrap();
         let now = chrono::Utc::now();
         let mk = |embedding: Option<Vec<f32>>| Node {
             id: "doc:proposal-a".into(),
-            kind: NodeKind::Proposal,
+            kind: NodeKind::Document,
             name: "Proposal A".into(),
             properties: serde_json::json!({}),
             file_path: None,
@@ -1605,27 +2024,11 @@ mod tests {
         };
 
         engine.upsert_node(&mk(Some(vec![0.1, 0.2, 0.3]))).unwrap();
-        let snapshot = engine.snapshot_embeddings().unwrap();
-        assert_eq!(snapshot.len(), 1);
-
-        // Simulate a scan: node deleted, then reinserted without an embedding.
-        engine.clear_worktree("develop").unwrap();
-        engine.upsert_node(&mk(None)).unwrap();
-        assert!(engine
-            .get_node("doc:proposal-a")
-            .unwrap()
-            .unwrap()
-            .embedding
-            .is_none());
-
-        let restored = engine.restore_embeddings(&snapshot).unwrap();
-        assert_eq!(restored, 1);
+        // A rescan writes the node again without an embedding; scans no
+        // longer delete nodes, so the stored embedding is kept.
+        engine.upsert_scanned_node(&mk(None)).unwrap();
         let node = engine.get_node("doc:proposal-a").unwrap().unwrap();
         assert_eq!(node.embedding.unwrap().len(), 3);
-
-        // A node whose id vanished entirely is simply not restored.
-        engine.clear_worktree("develop").unwrap();
-        assert_eq!(engine.restore_embeddings(&snapshot).unwrap(), 0);
     }
 
     fn embedding_model_for_test() -> Option<String> {

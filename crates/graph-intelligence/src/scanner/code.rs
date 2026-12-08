@@ -57,7 +57,7 @@ pub fn scan_rust_workspace(
             embedding_hash: None,
             updated_at: now,
         };
-        engine.upsert_node(&crate_node)?;
+        engine.upsert_scanned_node(&crate_node)?;
         metrics.crates_found += 1;
 
         // Scan all .rs files in the crate's src directory
@@ -96,11 +96,11 @@ pub fn scan_rust_workspace(
                 embedding_hash: None,
                 updated_at: now,
             };
-            engine.upsert_node(&module_node)?;
+            engine.upsert_scanned_node(&module_node)?;
             metrics.modules_found += 1;
 
             // Crate contains module
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: crate_id.clone(),
                 target_id: module_id.clone(),
                 relation: EdgeRelation::Contains,
@@ -148,7 +148,7 @@ pub fn scan_rust_workspace(
                 embedding_hash: None,
                 updated_at: now,
             };
-            engine.upsert_node(&module_with_metrics)?;
+            engine.upsert_scanned_node(&module_with_metrics)?;
 
             // Process each item in the file
             let ctx = FileScanContext {
@@ -203,7 +203,7 @@ fn scan_items(
                 let signature = format_struct_signature(s);
                 let (start, end) = span_lines(s.ident.span(), source);
 
-                engine.upsert_node(&Node {
+                engine.upsert_scanned_node(&Node {
                     id: node_id.clone(),
                     kind: NodeKind::Type,
                     name: name.clone(),
@@ -220,7 +220,7 @@ fn scan_items(
                 })?;
                 metrics.types_found += 1;
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -253,7 +253,7 @@ fn scan_items(
                 let signature = format_trait_signature(t);
                 let (start, end) = span_lines(t.ident.span(), source);
 
-                engine.upsert_node(&Node {
+                engine.upsert_scanned_node(&Node {
                     id: node_id.clone(),
                     kind: NodeKind::Type,
                     name: name.clone(),
@@ -270,7 +270,7 @@ fn scan_items(
                 })?;
                 metrics.types_found += 1;
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -303,7 +303,7 @@ fn scan_items(
                 let signature = format_enum_signature(e);
                 let (start, end) = span_lines(e.ident.span(), source);
 
-                engine.upsert_node(&Node {
+                engine.upsert_scanned_node(&Node {
                     id: node_id.clone(),
                     kind: NodeKind::Type,
                     name: name.clone(),
@@ -320,7 +320,7 @@ fn scan_items(
                 })?;
                 metrics.types_found += 1;
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -364,7 +364,7 @@ fn scan_items(
                 let signature = f.sig.to_token_stream().to_string();
                 let (start, end) = span_lines(f.sig.ident.span(), source);
 
-                engine.upsert_node(&Node {
+                engine.upsert_scanned_node(&Node {
                     id: node_id.clone(),
                     kind: node_kind,
                     name: name.clone(),
@@ -388,7 +388,7 @@ fn scan_items(
                     metrics.functions_found += 1;
                 }
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: if is_test {
@@ -431,7 +431,7 @@ fn scan_items(
                 };
                 let impl_id = format!("{}::impl::{}", module_id, sanitize_id(&impl_label));
 
-                engine.upsert_node(&Node {
+                engine.upsert_scanned_node(&Node {
                     id: impl_id.clone(),
                     kind: NodeKind::ImplBlock,
                     name: impl_label.clone(),
@@ -455,7 +455,7 @@ fn scan_items(
                 if let Some(trait_n) = &imp.trait_ {
                     let trait_path = trait_n.1.to_token_stream().to_string();
                     let trait_type_id = format!("{}::{}", module_id, sanitize_id(&trait_path));
-                    engine.upsert_edge(&Edge {
+                    engine.upsert_scan_edge(&Edge {
                         source_id: impl_id.clone(),
                         target_id: trait_type_id,
                         relation: EdgeRelation::TraitImpl,
@@ -466,7 +466,7 @@ fn scan_items(
                 }
 
                 // Module contains impl block
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: impl_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -491,7 +491,7 @@ fn scan_items(
                             NodeKind::Function
                         };
 
-                        engine.upsert_node(&Node {
+                        engine.upsert_scanned_node(&Node {
                             id: method_id.clone(),
                             kind: node_kind,
                             name: method_name.clone(),
@@ -515,7 +515,7 @@ fn scan_items(
                             metrics.functions_found += 1;
                         }
 
-                        engine.upsert_edge(&Edge {
+                        engine.upsert_scan_edge(&Edge {
                             source_id: impl_id.clone(),
                             target_id: method_id.clone(),
                             relation: EdgeRelation::Contains,
@@ -552,7 +552,7 @@ fn scan_items(
                 let use_path = u.to_token_stream().to_string();
                 // We record a simplified edge for top-level use statements
                 if let Some(imported_crate) = extract_use_crate(&u.tree) {
-                    engine.upsert_edge(&Edge {
+                    engine.upsert_scan_edge(&Edge {
                         source_id: module_id.to_string(),
                         target_id: format!("crate:{}", imported_crate),
                         relation: EdgeRelation::Imports,
@@ -615,7 +615,7 @@ fn scan_items(
                 let signature = format!("type {} = {}", name, t.ty.to_token_stream());
                 let (start, end) = span_lines(t.ident.span(), source);
 
-                engine.upsert_node(&Node {
+                engine.upsert_scanned_node(&Node {
                     id: node_id.clone(),
                     kind: NodeKind::Type,
                     name: name.clone(),
@@ -696,8 +696,8 @@ fn scan_items(
                         embedding_hash: None,
                         updated_at: now,
                     };
-                    engine.upsert_node(&sub_mod_node)?;
-                    engine.upsert_edge(&Edge {
+                    engine.upsert_scanned_node(&sub_mod_node)?;
+                    engine.upsert_scan_edge(&Edge {
                         source_id: module_id.to_string(),
                         target_id: sub_mod.clone(),
                         relation: EdgeRelation::Contains,
