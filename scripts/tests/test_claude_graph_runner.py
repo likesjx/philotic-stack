@@ -39,6 +39,15 @@ class StubGraph:
         self.nodes: dict[str, dict] = {}
         self.edges: list[dict] = []
         self.posts: list[tuple[str, dict]] = []
+        self.rev = 0
+        # test hooks: move a node's revision the next time it is read on its
+        # own (the runner's re-read), or refuse the next fenced update
+        self.bump_on_get: set[str] = set()
+        self.conflict_next_update = False
+
+    def tick(self) -> str:
+        self.rev += 1
+        return f"2026-12-08T00:00:{self.rev:02d}.000000Z"
 
     def add(self, node_id, kind, **props):
         self.nodes[node_id] = {"id": node_id, "kind": kind, "name": node_id, "properties": props,
@@ -69,6 +78,10 @@ class StubGraph:
                     return self._send([n for n in graph.nodes.values() if kind in (None, n["kind"])])
                 if len(parts) == 3 and parts[:2] == ["api", "nodes"]:
                     n = graph.nodes.get(parts[2])
+                    if n and parts[2] in graph.bump_on_get:
+                        graph.bump_on_get.discard(parts[2])
+                        n["properties"]["note"] = "edited by someone else"
+                        n["updated_at"] = graph.tick()
                     return self._send({"node": n, "edges": {}} if n else {"error": "nf"}, 200 if n else 404)
                 if len(parts) == 4 and parts[3] == "edges":
                     nid = parts[2]
@@ -81,7 +94,13 @@ class StubGraph:
                 parts = [unquote(p) for p in urlparse(self.path).path.split("/") if p]
                 graph.posts.append(("/".join(parts), body))
                 if len(parts) == 4 and parts[3] == "update":
-                    graph.nodes[parts[2]]["properties"].update(body["properties"])
+                    node = graph.nodes[parts[2]]
+                    fence = body.get("expected_updated_at")
+                    if fence is not None and (graph.conflict_next_update or fence != node["updated_at"]):
+                        graph.conflict_next_update = False
+                        return self._send({"error": "revision conflict"}, 409)
+                    node["properties"].update(body["properties"])
+                    node["updated_at"] = graph.tick()
                 elif parts == ["api", "session", "start"]:
                     graph.add(body["session_id"], "session", status="active", task_id=body.get("task_id"))
                 elif parts == ["api", "session", "close"]:
@@ -114,6 +133,11 @@ class RunnerUnitTest(unittest.TestCase):
 
     def test_eligible_task(self):
         self.assertTrue(self.r.evaluate(self.task(), set(), []).eligible)
+
+    def test_owner_by_stable_agent_id(self):
+        # Owners point at stable agent ids; claude-local is Rowan's runner alias.
+        self.assertTrue(self.r.evaluate(self.task(owner="agent:rowan"), set(), []).eligible)
+        self.assertFalse(self.r.evaluate(self.task(owner="agent:theo"), set(), []).eligible)
 
     def test_gates(self):
         cases = {
@@ -341,6 +365,15 @@ class RunnerEndToEndTest(unittest.TestCase):
         self.assertEqual(rc["commits"], 1)
         self.assertEqual([a["exit_code"] for a in rc["acceptance"]], [0])
         self.assertEqual(rc["claude_outcome"]["outcome"], "done")
+        # reservation is fenced on the selected revision, and worker start is
+        # recorded separately and after the claim
+        claim = next(b for path, b in self.graph.posts
+                     if path == "api/nodes/task:demo/update" and b["properties"].get("status") == "in_progress")
+        self.assertEqual(claim["expected_updated_at"], "2026-11-21T00:00:00Z")
+        self.assertEqual(p["reserved_revision"], "2026-11-21T00:00:00Z")
+        self.assertTrue(rc["worker_started"])
+        self.assertLessEqual(p["claimed_at"], p["worker_started_at"])
+        self.assertIn("worker_started_at", p)
 
         paths = [path for path, _ in self.graph.posts]
         self.assertIn("api/session/start", paths)
@@ -370,6 +403,84 @@ class RunnerEndToEndTest(unittest.TestCase):
         p = self.graph.nodes["task:demo"]["properties"]
         self.assertEqual(p["status"], "blocked")
         self.assertIn("acceptance commands failed", p["blocker"])
+
+    def claude_ran(self) -> bool:
+        return any((d / "claude.json").exists() for d in self.state.iterdir() if d.is_dir()) \
+            if self.state.exists() else False
+
+    def test_reservation_refused_when_task_moved_after_selection(self):
+        self.graph.bump_on_get.add("task:demo")
+        r = self.run_runner("once")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("changed since it was selected", r.stdout)
+        p = self.graph.nodes["task:demo"]["properties"]
+        self.assertEqual(p["status"], "open")
+        self.assertNotIn("claimed_by", p)
+        self.assertNotIn("api/session/start", [path for path, _ in self.graph.posts])
+        self.assertFalse(self.claude_ran())
+
+    def test_fenced_claim_conflict_claims_nothing(self):
+        self.graph.conflict_next_update = True
+        r = self.run_runner("once")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("lost the revision race", r.stdout)
+        self.assertEqual(self.graph.nodes["task:demo"]["properties"]["status"], "open")
+        self.assertNotIn("api/session/start", [path for path, _ in self.graph.posts])
+
+    def test_failed_start_blocks_without_starting_worker(self):
+        # The worktree path is taken, so the run fails before the worker starts.
+        (self.repo.parent / "repo-claude-demo").mkdir()
+        r = self.run_runner("once")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        p = self.graph.nodes["task:demo"]["properties"]
+        self.assertEqual(p["status"], "blocked")
+        self.assertIn("worker never started", p["blocker"])
+        self.assertNotIn("worker_started_at", p)
+        self.assertFalse(p["receipt"]["worker_started"])
+        self.assertIn("claimed_at", p)
+        self.assertFalse(self.claude_ran())
+
+    def test_restart_after_dead_run_reconciles_without_rerunning(self):
+        # A run claimed the task, started its worker, then died (no receipt, the
+        # lock left behind). The next run must not repeat that work.
+        p = self.graph.nodes["task:demo"]["properties"]
+        p.update(status="in_progress", claimed_by="claude-local", claim_session="session:dead-run",
+                 claimed_at="2026-01-01T00:00:00+00:00", worker_started_at="2026-01-01T00:00:05+00:00")
+        self.state.mkdir(parents=True)
+        lock = self.state / "lock"
+        lock.mkdir()
+        os.utime(lock, (0, 0))
+
+        r = self.run_runner("list")
+        self.assertIn("would mark task:demo blocked", r.stdout)
+        self.assertEqual(self.graph.posts, [])
+
+        r = self.run_runner("once")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        p = self.graph.nodes["task:demo"]["properties"]
+        self.assertEqual(p["status"], "blocked")
+        self.assertIn("session:dead-run", p["blocker"])
+        self.assertIn("worker started", p["blocker"])
+        self.assertEqual(p["dead_run_session"], "session:dead-run")
+        self.assertNotIn("api/session/start", [path for path, _ in self.graph.posts])
+        self.assertFalse(self.claude_ran())
+        self.assertFalse(lock.exists())
+
+        # a third run finds nothing to do and changes nothing
+        before = len(self.graph.posts)
+        r = self.run_runner("once")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.graph.posts), before)
+
+    def test_recent_in_progress_claim_is_left_alone(self):
+        from datetime import datetime, timezone
+        p = self.graph.nodes["task:demo"]["properties"]
+        p.update(status="in_progress", claimed_by="claude-local", claim_session="session:live",
+                 claimed_at=datetime.now(timezone.utc).isoformat(timespec="seconds"))
+        r = self.run_runner("once")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.graph.nodes["task:demo"]["properties"]["status"], "in_progress")
+        self.assertEqual(self.graph.posts, [])
 
 
 if __name__ == "__main__":

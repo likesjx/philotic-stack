@@ -3,7 +3,7 @@ title: Claude Code Graph Task Runner Proposal
 doc_type: proposal
 domain: workflow-docs
 status: proposed
-last_updated: 2026-11-21
+last_updated: 2026-12-08
 tags:
 - intel-graph
 - claude-code
@@ -58,10 +58,15 @@ launchd (every 30 min, off until enable switch)
        1. select   GET task nodes; keep owner=claude-local, status open,
                    autorun=true, acceptance_cmd in allowlist, no active
                    session, no open `blocks` edge. Rank by priority.
-       2. claim    POST update {status: in_progress, claim_session}
-                   + read-back; POST /api/session/start (agent=claude-local)
+       0. reconcile in_progress claims of claude-local older than the
+                   longest possible run → blocked ("run died, not re-run")
+       2. reserve  re-read the task; refuse if updated_at moved since select.
+                   POST update {status: in_progress, claim_session,
+                   reserved_revision} with expected_updated_at (409 on a
+                   race) + read-back; POST /api/session/start
        3. isolate  git fetch origin develop; worktree ../philotic-stack-claude-<slug>
-                   on branch claude/ig-<slug>
+                   on branch claude/ig-<slug>; then record worker_started_at
+                   on the task, separate from claimed_at
        4. work     claude -p … --permission-mode dontAsk
                      --settings .claude/runner/settings.json
                      --mcp-config .claude/runner/mcp.json --strict-mcp-config
@@ -148,9 +153,15 @@ head sha and branch as evidence.
 - **Hotel mailbox** (`codex/hotel-project-mailbox`, not on GitHub at the time
   of writing): out of scope here. Notification today is the task status
   change; routing `in_review`/`blocked` through the mailbox is a follow-up.
-- **local_work.rs leases/fences**: the runner's claim is a status property plus
-  read-back, sufficient for one runner per agent. If more runners appear, the
-  claim should move to the lease/fence protocol.
+- **local_work.rs leases/fences**: the runner reserves the exact task revision
+  it selected: `POST /api/nodes/:id/update` and `graph_update_node` accept an
+  optional `expected_updated_at` fence, checked under the engine lock (409 /
+  error on mismatch). A server without the fence ignores the field, so the
+  claim_session read-back stays as the second check. Worker start is recorded
+  apart from the claim, and a run that dies leaves an in_progress claim that
+  the next run reconciles to `blocked` without repeating the work. This is
+  the single-runner pilot Priti asked for (Dec 8); concurrency and expiring
+  leases wait for her answer on lease terms.
 - **Munin key translation**: not used. The runner adds no credentials, no key
   vault and no remote access; it talks to the loopback graph only.
 
@@ -160,7 +171,14 @@ head sha and branch as evidence.
   graph REST server, throwaway git origin, fake `claude` binary. Covers gate
   logic, acceptance allowlist, dry run claims nothing, disabled switch claims
   nothing, happy path → `in_review` with receipt/test-run/decision/close all
-  stamped `claude-local` and nothing pushed, failing acceptance → `blocked`.
+  stamped `claude-local` and nothing pushed, failing acceptance → `blocked`,
+  a task that moved after selection is not claimed, a fenced claim that loses
+  the race claims nothing, a failed start → `blocked` with no worker start
+  recorded and no session run, and a restart after a dead run marks that
+  task `blocked` once without re-running it.
+- `crates/graph-intelligence/tests/server_test.rs`
+  `test_api_update_node_revision_fence`: a stale `expected_updated_at` gets
+  409 and changes nothing; a malformed one gets 400.
 - Not verified here: the real graph server, the real `claude` CLI flags on the
   operator's installed version (`dontAsk`, `--setting-sources`), launchd.
   `just claude-runner-doctor` and `just claude-runner-list` are the first
