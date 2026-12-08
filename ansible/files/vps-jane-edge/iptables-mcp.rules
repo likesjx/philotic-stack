@@ -4,8 +4,9 @@
 -A INPUT -i br+ -p tcp -m multiport --dports 8911,8912,9100 -j ACCEPT
 -A INPUT -i docker0 -p tcp -m multiport --dports 8911,8912,9100 -j ACCEPT
 -A INPUT -i eth0 -p tcp -m multiport --dports 8911,8912,9100 -j DROP
-# PROPOSED, not live (Memory MCP runbook, Step 0): the native-memory pilot
-# listens with mTLS on the Traefik bridge gateway 172.18.0.1:19101. Applied
-# live 2026-12-08 as line 72 of rules.v4. On its own it is not enough: the nft
-# table philotic_native_guard_20261128 drops 19101 at raw-1 before iptables.
+# Record only, do not apply: the retired native-memory pilot listens with mTLS
+# on 172.18.0.1:19101. During diagnosis on 2026-12-08 an accept like the one
+# below was added by hand on the box (outside this repo) and removed the same
+# day with Jared's yes; rules.v4 again matches its backup. The pilot stays
+# closed by the nft table philotic_native_guard_20261128 (raw-1, before iptables).
 # -A INPUT -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT

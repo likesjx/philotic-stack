@@ -60,10 +60,11 @@ sudo grep -rl 'native-memory/mcp' /opt/philotic/native-memory-pilot/config/
 
 ## Steps
 
-### Step 0 — make the pilot reachable through Traefik (needs Jared's yes)
+### Step 0 — historical record only: retired pilot reachability (do not run)
 
-Cause and exact fix: see "Step 0 diagnosis" below, filled in from the
-read-only checks. Done when, from outside:
+The pilot is retired and its block is intentional (see the retarget note
+above). This step and "Step 0 diagnosis" record what was found on 2026-12-08;
+nothing here should be applied. The check it used was:
 
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' https://mcp.jaredlikes.com/.well-known/oauth-protected-resource/native-memory/mcp   # 200
@@ -106,14 +107,19 @@ sudo cp -a /opt/philotic/native-memory-pilot/config /opt/philotic/native-memory-
 cp ansible/files/vps-jane-edge/traefik-memory-oauth.yml /home/deploy/traefik/dynamic/memory-oauth.yml
 ```
 
-The file reuses the pilot's service and mTLS transport and adds only the
-`/memory` paths. Traefik's file provider picks it up without a restart.
+The file adds only the `/memory` routers. Their service,
+`memory-beta-candidate@file`, is left commented out and unbound until Priti and
+Mateo hand over the December beta candidate's listener and mTLS transport; until
+then the routers have no backend and `/memory` answers with an error, while
+`/mcp` is unaffected. Do not point it at the retired pilot. Traefik's file
+provider picks it up without a restart.
 
 ### Step 4 — firewall
 
-See "Step 0 diagnosis": the pilot listens on the Docker bridge address
-`172.18.0.1`, not the public interface, so `/memory` needs no new port. Only
-the rule from Step 0 applies, if any.
+`/memory` needs no new public port: Traefik reaches the candidate over the
+Docker bridge. Any host rule for the candidate's listener comes with the
+handover and must not reopen the retired pilot's port (19101), which the Nov 28
+nft guard keeps closed.
 
 ### Step 5 — checks from outside
 

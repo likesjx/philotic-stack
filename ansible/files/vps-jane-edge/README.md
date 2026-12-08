@@ -16,8 +16,8 @@ Routes on `https://mcp.jaredlikes.com`:
 | `/mcp` | `host.docker.internal:9100` via `mcp-frontdoor-bridge.service` (socat) | membrane-mcp general listener (loopback) |
 | `/lifegraph/mcp` | `:8911/mcp` | `lifegraph-readonly` endpoint |
 | `/agent/mcp` | `:8912/mcp` | `agent-frontdoor` endpoint ([proposal](../../../docs/architecture/AGENT_FRONTDOOR_PROPOSAL.md)) |
-| `/native-memory/mcp` (live, not in this repo) | `https://172.18.0.1:19101` (mTLS) | `mcp-membrane-native-memory-pilot`, OAuth |
-| `/memory/mcp` (proposed) | same pilot service, path rewritten to `/mcp` | Memory connector for claude.ai |
+| `/native-memory/mcp` (retired pilot, not in this repo) | `https://172.18.0.1:19101` (mTLS), blocked by the Nov 28 nft guard | `mcp-membrane-native-memory-pilot`, OAuth |
+| `/memory/mcp` (proposed, unbound) | `memory-beta-candidate@file`, path rewritten to `/mcp`; unbound until the December beta candidate is handed over | Memory connector for claude.ai (not the retired pilot) |
 
 Loopback trust: the `/mcp` route arrives at membrane-mcp from `127.0.0.1`
 (socat). membrane-mcp treats any request carrying `X-Forwarded-For`,

@@ -242,8 +242,8 @@ mod tests {
     /// Pins the proposed Claude connector contract for https://mcp.jaredlikes.com/memory/mcp
     /// (docs/operations/MEMORY_MCP_ROUTE_RUNBOOK.md): recall-only, exact audience, and
     /// metadata at the matching protected-resource path. Sibling routes on the same host
-    /// (incumbent /mcp, retired /native-memory/mcp, /personal/mcp, /intelligraph/mcp)
-    /// must never satisfy this binding.
+    /// (live /mcp, /lifegraph/mcp and /agent/mcp; retired /native-memory/mcp; the old
+    /// /personal/mcp; and the planned /intelligraph/mcp) must never satisfy this binding.
     #[test]
     fn memory_route_binding_rejects_sibling_audiences_and_write() {
         const MEMORY: &str = "https://mcp.jaredlikes.com/memory/mcp";
@@ -259,6 +259,8 @@ mod tests {
         c.scope = Some(RECALL.into());
         for aud in [
             "https://mcp.jaredlikes.com/mcp",
+            "https://mcp.jaredlikes.com/lifegraph/mcp",
+            "https://mcp.jaredlikes.com/agent/mcp",
             "https://mcp.jaredlikes.com/native-memory/mcp",
             "https://mcp.jaredlikes.com/personal/mcp",
             "https://mcp.jaredlikes.com/intelligraph/mcp",
