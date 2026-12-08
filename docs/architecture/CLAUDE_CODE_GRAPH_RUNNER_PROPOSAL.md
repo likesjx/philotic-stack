@@ -95,6 +95,7 @@ an `owner` property on the task (the graph rejects `assigned_to` edges).
 | `status: open` | yes | `ready`/`todo` also accepted |
 | `autorun: true` | yes | per-task operator opt-in; nothing runs by default |
 | `acceptance_cmd` | yes | no tests, no autonomous run; the result is gated on it |
+| `content`/`description`/`summary` or `scope` | yes | a task with no text can only end blocked (Dec 8 pilot) |
 | `seam_id`, `proposal_id` | no | linked into the session and context |
 | `base_ref` | no | defaults to `develop` |
 

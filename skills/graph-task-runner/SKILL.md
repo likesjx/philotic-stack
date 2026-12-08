@@ -71,13 +71,17 @@ A task node is picked up only when ALL of these hold:
 
 | Property | Value |
 |---|---|
-| `owner` | `claude-local` |
+| `owner` | `claude-local` or `agent:rowan` |
 | `status` | `open` (or `ready` / `todo`) |
 | `autorun` | `true` — the operator's per-task opt-in |
 | `acceptance_cmd` | string or list; each must match the runner allowlist: `just check\|test\|build\|format\|test-suite`, `cargo test\|check\|clippy\|build -p <crate> [args]`, `python3 [-B] -m unittest [args]` |
+| task text | a brief in `content`, `description` or `summary`, or at least a `scope`; a task with none is skipped |
 
 Optional: `priority` (1–5, default 3), `base_ref` (default `develop`),
-`proposal_id`, `seam_id`, `content`/`description` (the brief).
+`proposal_id`, `seam_id`. The worker's brief is the body plus `scope` and
+`source`, each labelled. Worker commits are authored as
+`claude-local graph runner <claude-local@graph-runner.invalid>`
+(override with `IG_RUNNER_GIT_NAME` / `IG_RUNNER_GIT_EMAIL`).
 A task with an incoming `blocks` edge from a node that is not done is skipped,
 as is a task with an active session.
 

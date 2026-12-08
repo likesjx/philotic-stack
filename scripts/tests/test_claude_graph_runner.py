@@ -127,7 +127,8 @@ class RunnerUnitTest(unittest.TestCase):
         self.r = load_runner()
 
     def task(self, **props):
-        base = {"owner": "claude-local", "status": "open", "autorun": True, "acceptance_cmd": "just test"}
+        base = {"owner": "claude-local", "status": "open", "autorun": True, "acceptance_cmd": "just test",
+                "description": "Do the thing."}
         base.update(props)
         return {"id": "task:t", "properties": base}
 
@@ -151,6 +152,26 @@ class RunnerUnitTest(unittest.TestCase):
                 c = self.r.evaluate(t, set(), [])
                 self.assertFalse(c.eligible)
                 self.assertIn(why, " ".join(c.reasons))
+
+    def test_task_without_text_is_skipped(self):
+        # The Dec 8 pilot claimed a task with no body and the worker could only block.
+        for empty in ({"description": None}, {"description": "  "}, {"description": None, "source": "Priti"}):
+            with self.subTest(empty):
+                c = self.r.evaluate(self.task(**empty), set(), [])
+                self.assertFalse(c.eligible)
+                self.assertIn("no task text", " ".join(c.reasons))
+        self.assertTrue(self.r.evaluate(self.task(description=None, scope="skills/x/SKILL.md"), set(), []).eligible)
+        self.assertTrue(self.r.evaluate(self.task(description=None, summary="Fix it."), set(), []).eligible)
+
+    def test_prompt_carries_scope_and_source(self):
+        t = self.task(description="Replace the ending.", scope="skills/graph-intelligence/SKILL.md only",
+                      source=["Priti", "Jared Dec 8"])
+        prompt = self.r.build_prompt(t, "session:s", "claude/ig-t", ["just test"])
+        body = prompt.split("<task-text>")[1].split("</task-text>")[0]
+        self.assertIn("Replace the ending.", body)
+        self.assertIn("Scope: skills/graph-intelligence/SKILL.md only", body)
+        self.assertIn("Source: Priti, Jared Dec 8", body)
+        self.assertEqual(self.r.task_text({"scope": "a"}), "Scope: a")
 
     def test_acceptance_allowlist(self):
         ok = ["just test", "cargo test -p graph-intelligence", "cargo check -p aiua --tests",
@@ -331,9 +352,10 @@ class RunnerEndToEndTest(unittest.TestCase):
             "PHILOTIC_REPO": str(repo),
         })
         self.graph.add("task:demo", "task", owner="claude-local", status="open", autorun=True,
-                       acceptance_cmd="python3 -m unittest discover -s tests", proposal_id="proposal:p")
+                       acceptance_cmd="python3 -m unittest discover -s tests", proposal_id="proposal:p",
+                       description="Add work.txt.")
         self.graph.add("task:other", "task", owner="codex", status="open", autorun=True,
-                       acceptance_cmd="just test")
+                       acceptance_cmd="just test", description="Not ours.")
 
     def tearDown(self):
         self.server.shutdown()
@@ -386,6 +408,12 @@ class RunnerEndToEndTest(unittest.TestCase):
 
         # the session saw its runner identity, and nothing reached the origin
         wt = Path(rc["worktree"])
+        # worker commits carry the runner's git identity, not the operator's (here "t")
+        author = subprocess.run(["git", "log", "-1", "--format=%an <%ae>|%cn <%ce>"], cwd=wt, text=True,
+                                capture_output=True).stdout.strip()
+        ident = "claude-local graph runner <claude-local@graph-runner.invalid>"
+        self.assertEqual(author, f"{ident}|{ident}")
+        self.assertEqual(rc["git_author"], ident)
         env_line = (wt / "runner-env.txt").read_text().split()
         self.assertEqual(env_line[0], "1")
         self.assertEqual(env_line[2], "task:demo")
