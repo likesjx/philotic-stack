@@ -42,9 +42,18 @@ pub struct DocScanReport {
     pub ledger_marked_missing: usize,
     /// Ledger nodes whose source came back, flag cleared.
     pub ledger_found_again: usize,
-    /// Ids the scan refused to write because an earlier file or row in this
-    /// scan already claimed them.
+    /// Ids the scan did not write, with the reason: an earlier file or row in
+    /// this scan claimed the id, or the node is bound to a different source
+    /// file. A node keeps the source it was first scanned from.
     pub id_collisions: Vec<String>,
+    /// `id.field` where the stored value differs from both the file and the
+    /// value the scan last wrote, so it was authored in the graph (or predates
+    /// the scan baseline). The stored value is kept; the file value is not
+    /// applied.
+    pub field_conflicts: Vec<String>,
+    /// docs/task.md rows that share their text with another row and carry no
+    /// explicit id. Their identity is ambiguous, so they are not written.
+    pub ambiguous_task_rows: Vec<String>,
     /// Old positional task.md ids linked to their stable successor.
     pub legacy_task_ids_mapped: usize,
     /// Old positional task.md ids with no single matching row. They are
@@ -58,12 +67,14 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
     let mut count = 0;
     let mut report = DocScanReport::default();
 
-    let existing_doc_nodes = existing_doc_node_map(engine)?;
-    // Ids of ledger nodes this scan found a source for; anything file-backed
-    // and not seen is flagged source_missing at the end instead of deleted.
+    // Ids this scan wrote from a source; anything file-backed and not seen is
+    // flagged source_missing at the end instead of deleted.
     let mut seen: HashSet<String> = HashSet::new();
+    // Ids whose identity is ambiguous: reported only, never written or flagged.
+    let mut hold: HashSet<String> = HashSet::new();
 
-    // Rebuild reference docs from disk; ledger nodes are upserted, never cleared.
+    // Drop the scanner's own edges so removed references disappear. No node
+    // is deleted and no authored edge is touched.
     engine.clear_scanned_doc_nodes()?;
 
     // Collect all .md files from multiple scan roots
@@ -105,7 +116,21 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
     }) {
         if let Ok(content) = fs::read_to_string(domain_map_path) {
             let (_, body) = parse_frontmatter(&content);
-            parse_domain_map(&body, engine)?;
+            for (id, name, props) in parse_domain_map(&body) {
+                claim_and_write(
+                    engine,
+                    &mut seen,
+                    &mut report,
+                    now,
+                    ScannedNode {
+                        id: &id,
+                        kind: NodeKind::Domain,
+                        name: &name,
+                        scanned: props,
+                        source: "docs/architecture/DOMAIN_MAP.md",
+                    },
+                )?;
+            }
         }
     }
 
@@ -193,31 +218,21 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
             "content_source": "scan:file",
         });
 
-        // Two files mapping to one id: the first in sorted order keeps it and
-        // the rest are reported, so the id never flips between sources.
-        if seen.contains(node_id.as_str()) {
-            report.id_collisions.push(format!("{node_id} ({rel_path})"));
+        if !claim_and_write(
+            engine,
+            &mut seen,
+            &mut report,
+            now,
+            ScannedNode {
+                id: &node_id,
+                kind: node_kind,
+                name: &title,
+                scanned: scanned_properties,
+                source: &rel_path,
+            },
+        )? {
             continue;
         }
-
-        let properties = merge_doc_properties(existing_doc_nodes.get(&node_id), scanned_properties);
-
-        engine.upsert_node(&Node {
-            id: node_id.clone(),
-            kind: node_kind,
-            name: title.clone(),
-            properties,
-            file_path: Some(rel_path.clone()),
-            worktree: String::new(),
-            created_at: now,
-            embedding: None,
-            embedding_model: None,
-            embedding_dims: None,
-            embedding_updated: None,
-            embedding_hash: None,
-            updated_at: now,
-        })?;
-        seen.insert(node_id.clone());
         count += 1;
 
         if let Some(domain) = frontmatter.domain.as_deref() {
@@ -385,11 +400,11 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
 
         // If this is task.md, parse task items
         if file_name == "task" {
-            parse_task_items(&body, engine, &mut seen, &mut report)?;
+            parse_task_items(&body, engine, &mut seen, &mut hold, &mut report)?;
         }
     }
 
-    let (marked, cleared) = engine.mark_ledger_sources(&seen, now)?;
+    let (marked, cleared) = engine.mark_ledger_sources(&seen, &hold, now)?;
     if marked > 0 || cleared > 0 {
         eprintln!(
             "[scan] ledger sources: {} newly missing (kept, flagged source_missing), {} found again",
@@ -398,14 +413,33 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
     }
     if !report.id_collisions.is_empty() {
         eprintln!(
-            "[scan] {} files or rows not written because an earlier one in this scan claimed the same id (first in sorted order wins), e.g. {}",
+            "[scan] {} files or rows not written: their id is held by another source, e.g. {}",
             report.id_collisions.len(),
-            report.id_collisions.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+            report
+                .id_collisions
+                .iter()
+                .take(5)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !report.field_conflicts.is_empty() {
+        eprintln!(
+            "[scan] {} stored fields differ from the file and from the last scan; kept as stored, e.g. {}",
+            report.field_conflicts.len(),
+            report.field_conflicts.iter().take(5).cloned().collect::<Vec<_>>().join(", ")
+        );
+    }
+    if !report.ambiguous_task_rows.is_empty() {
+        eprintln!(
+            "[scan] {} docs/task.md rows have an ambiguous id (shared text and no explicit id, or a repeated or malformed explicit id); not written",
+            report.ambiguous_task_rows.len()
         );
     }
     if !report.legacy_task_ids_unresolved.is_empty() {
         eprintln!(
-            "[scan] {} old task.md ids have no single matching row; left as they are: {}",
+            "[scan] {} old task.md ids have no single matching row; left untouched: {}",
             report.legacy_task_ids_unresolved.len(),
             report.legacy_task_ids_unresolved.join(", ")
         );
@@ -422,71 +456,148 @@ fn upsert_scan_edge(engine: &GraphEngine, edge: Edge) -> Result<()> {
     engine.upsert_scan_edge(&edge)
 }
 
-/// Merge freshly parsed fields onto the stored node's properties: parsed keys
-/// win, every other key (status, owner, notes written by agents) is kept.
-fn merge_parsed_properties(
+/// A node as one source file or row describes it.
+struct ScannedNode<'a> {
+    id: &'a str,
+    kind: NodeKind,
+    name: &'a str,
+    scanned: serde_json::Value,
+    source: &'a str,
+}
+
+/// Property holding a short hash of each value the scan last wrote, so the
+/// next scan can tell a value the file still owns from one written in the
+/// graph since.
+pub const SCAN_BASELINE_KEY: &str = "scan_baseline";
+
+fn value_hash(value: &serde_json::Value) -> String {
+    use sha2::{Digest, Sha256};
+    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))[..16].to_string()
+}
+
+/// Write one scanned node without overwriting anything it does not own.
+///
+/// - Source binding: a node that already has a `file_path` keeps it. Another
+///   file or row claiming the same id is reported, never written, so adding
+///   a file can not take over an existing record. Within one scan the first
+///   claim (sorted file order) wins.
+/// - Field ownership: each scanned field is written only when the stored
+///   value is absent, already equal, or still the value the scan last wrote
+///   (tracked in [`SCAN_BASELINE_KEY`]). Anything else was changed in the
+///   graph and is kept, and the conflict is reported. Keys the file does not
+///   declare are never touched, and neither is `created_at`.
+///
+/// Returns whether the node was written (and so counts as seen).
+fn claim_and_write(
     engine: &GraphEngine,
-    id: &str,
-    parsed: serde_json::Value,
-) -> Result<serde_json::Value> {
-    let mut merged = engine
-        .get_node(id)?
+    seen: &mut HashSet<String>,
+    report: &mut DocScanReport,
+    now: chrono::DateTime<Utc>,
+    node: ScannedNode<'_>,
+) -> Result<bool> {
+    if seen.contains(node.id) {
+        report.id_collisions.push(format!(
+            "{} ({}: an earlier source in this scan claimed it)",
+            node.id, node.source
+        ));
+        return Ok(false);
+    }
+    let existing = engine.get_node(node.id)?;
+    if let Some(bound) = existing
+        .as_ref()
+        .and_then(|n| n.file_path.as_deref())
+        .filter(|p| !p.is_empty() && *p != node.source)
+    {
+        report
+            .id_collisions
+            .push(format!("{} ({}: bound to {})", node.id, node.source, bound));
+        return Ok(false);
+    }
+
+    let mut props = existing
+        .as_ref()
         .and_then(|n| n.properties.as_object().cloned())
         .unwrap_or_default();
-    if let Some(parsed) = parsed.as_object() {
-        for (key, value) in parsed {
-            merged.insert(key.clone(), value.clone());
-        }
-    }
-    Ok(serde_json::Value::Object(merged))
-}
+    let mut baseline = props
+        .get(SCAN_BASELINE_KEY)
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
 
-fn existing_doc_node_map(engine: &GraphEngine) -> Result<std::collections::HashMap<String, Node>> {
-    let mut map = std::collections::HashMap::new();
-    for kind in [
-        NodeKind::Proposal,
-        NodeKind::Domain,
-        NodeKind::Seam,
-        NodeKind::Task,
-        NodeKind::Document,
-        NodeKind::Skill,
-        NodeKind::Sver,
-    ] {
-        for node in engine.query_nodes(Some(kind), None)? {
-            if node.worktree.is_empty() {
-                map.insert(node.id.clone(), node);
+    // Decide one field: Some(new value) to write, None to keep what is stored.
+    let mut decide =
+        |key: &str, stored: Option<&serde_json::Value>, scanned: &serde_json::Value| {
+            let new_hash = value_hash(scanned);
+            let outcome = match stored {
+                None => Some(scanned.clone()),
+                Some(current) if value_hash(current) == new_hash => None,
+                Some(current)
+                    if baseline.get(key).and_then(|h| h.as_str())
+                        == Some(value_hash(current).as_str()) =>
+                {
+                    Some(scanned.clone())
+                }
+                Some(_) => {
+                    report.field_conflicts.push(format!("{}.{}", node.id, key));
+                    return None;
+                }
+            };
+            baseline.insert(key.to_string(), new_hash.into());
+            outcome
+        };
+
+    let stored_name = existing
+        .as_ref()
+        .map(|n| serde_json::Value::from(n.name.clone()));
+    let name = match decide("@name", stored_name.as_ref(), &node.name.into()) {
+        Some(v) => v.as_str().unwrap_or(node.name).to_string(),
+        None => existing
+            .as_ref()
+            .map(|n| n.name.clone())
+            .unwrap_or_else(|| node.name.to_string()),
+    };
+    let stored_kind = existing
+        .as_ref()
+        .map(|n| serde_json::Value::from(n.kind.as_str()));
+    let kind = match decide("@kind", stored_kind.as_ref(), &node.kind.as_str().into()) {
+        Some(_) => node.kind,
+        None => existing.as_ref().map(|n| n.kind).unwrap_or(node.kind),
+    };
+    if let Some(scanned) = node.scanned.as_object() {
+        for (key, value) in scanned {
+            if is_missing_value(value) {
+                // The file says nothing here; never blank a stored value.
+                if !props.contains_key(key) {
+                    props.insert(key.clone(), value.clone());
+                }
+                continue;
+            }
+            if let Some(v) = decide(key, props.get(key), value) {
+                props.insert(key.clone(), v);
             }
         }
     }
-    Ok(map)
-}
+    props.insert(
+        SCAN_BASELINE_KEY.into(),
+        serde_json::Value::Object(baseline),
+    );
 
-fn merge_doc_properties(existing: Option<&Node>, scanned: serde_json::Value) -> serde_json::Value {
-    let mut merged = scanned.as_object().cloned().unwrap_or_default();
-
-    if let Some(existing) = existing {
-        if let Some(existing_props) = existing.properties.as_object() {
-            for (key, value) in existing_props {
-                if key == "content" || key == "content_format" || key == "content_source" {
-                    let is_graph_authored_content = existing_props
-                        .get("content_source")
-                        .and_then(|v| v.as_str())
-                        == Some("graph");
-                    if is_graph_authored_content {
-                        merged.insert(key.clone(), value.clone());
-                    }
-                    continue;
-                }
-
-                let scanned_missing = merged.get(key).map(is_missing_value).unwrap_or(true);
-                if scanned_missing {
-                    merged.insert(key.clone(), value.clone());
-                }
-            }
-        }
-    }
-
-    serde_json::Value::Object(merged)
+    engine.upsert_node(&Node {
+        id: node.id.to_string(),
+        kind,
+        name,
+        properties: serde_json::Value::Object(props),
+        file_path: Some(node.source.to_string()),
+        worktree: String::new(),
+        created_at: now,
+        embedding: None,
+        embedding_model: None,
+        embedding_dims: None,
+        embedding_updated: None,
+        embedding_hash: None,
+        updated_at: now,
+    })?;
+    seen.insert(node.id.to_string());
+    Ok(true)
 }
 
 fn is_missing_value(value: &serde_json::Value) -> bool {
@@ -549,36 +660,24 @@ fn parse_seam_registry(
             }
 
             let node_id = format!("seam:{}", seam_id);
-            if seen.contains(node_id.as_str()) {
-                report
-                    .id_collisions
-                    .push(format!("{node_id} (seam registry)"));
+            if !claim_and_write(
+                engine,
+                seen,
+                report,
+                now,
+                ScannedNode {
+                    id: &node_id,
+                    kind: NodeKind::Seam,
+                    name: seam_id,
+                    scanned: serde_json::json!({
+                        "domain": domain,
+                        "proposal_ref": proposal_ref,
+                    }),
+                    source: "docs/architecture/SEAM_REGISTRY.md",
+                },
+            )? {
                 continue;
             }
-            let properties = merge_parsed_properties(
-                engine,
-                &node_id,
-                serde_json::json!({
-                    "domain": domain,
-                    "proposal_ref": proposal_ref,
-                }),
-            )?;
-            engine.upsert_node(&Node {
-                id: node_id.clone(),
-                kind: NodeKind::Seam,
-                name: seam_id.to_string(),
-                properties,
-                file_path: Some("docs/architecture/SEAM_REGISTRY.md".into()),
-                worktree: String::new(),
-                created_at: now,
-                embedding: None,
-                embedding_model: None,
-                embedding_dims: None,
-                embedding_updated: None,
-                embedding_hash: None,
-                updated_at: now,
-            })?;
-            seen.insert(node_id.clone());
 
             // Create edge to proposal if proposal_ref contains a markdown link
             if !proposal_ref.is_empty() {
@@ -628,10 +727,10 @@ fn parse_seam_registry(
     Ok(())
 }
 
-/// Parse the authoritative domain catalog from DOMAIN_MAP.md and create first-class domain nodes.
-fn parse_domain_map(body: &str, engine: &GraphEngine) -> Result<()> {
-    let now = Utc::now();
-
+/// Parse the authoritative domain catalog from DOMAIN_MAP.md into
+/// `(id, title, properties)` for each domain.
+fn parse_domain_map(body: &str) -> Vec<(String, String, serde_json::Value)> {
+    let mut domains = Vec::new();
     let mut current_title = String::new();
     let mut current_domain_id = String::new();
     let mut current_truth: Vec<String> = Vec::new();
@@ -639,41 +738,26 @@ fn parse_domain_map(body: &str, engine: &GraphEngine) -> Result<()> {
     let mut supporting_docs: Vec<String> = Vec::new();
     let mut current_bucket = "";
 
-    let commit_section = |engine: &GraphEngine,
+    let commit_section = |domains: &mut Vec<(String, String, serde_json::Value)>,
                           title: &str,
                           domain_id: &str,
                           current_truth: &[String],
                           active_proposals: &[String],
-                          supporting_docs: &[String]|
-     -> Result<()> {
+                          supporting_docs: &[String]| {
         if domain_id.is_empty() {
-            return Ok(());
+            return;
         }
-
-        let node_id = format!("domain:{}", domain_id);
-        engine.upsert_node(&Node {
-            id: node_id,
-            kind: NodeKind::Domain,
-            name: title.to_string(),
-            properties: serde_json::json!({
+        domains.push((
+            format!("domain:{}", domain_id),
+            title.to_string(),
+            serde_json::json!({
                 "scope": title,
                 "current_truth": current_truth,
                 "active_proposals": active_proposals,
                 "supporting_docs": supporting_docs,
                 "source": "docs/architecture/DOMAIN_MAP.md",
             }),
-            file_path: Some("docs/architecture/DOMAIN_MAP.md".into()),
-            worktree: String::new(),
-            created_at: now,
-            embedding: None,
-            embedding_model: None,
-            embedding_dims: None,
-            embedding_updated: None,
-            embedding_hash: None,
-            updated_at: now,
-        })?;
-
-        Ok(())
+        ));
     };
 
     for line in body.lines() {
@@ -681,13 +765,13 @@ fn parse_domain_map(body: &str, engine: &GraphEngine) -> Result<()> {
 
         if trimmed.starts_with("## ") {
             commit_section(
-                engine,
+                &mut domains,
                 &current_title,
                 &current_domain_id,
                 &current_truth,
                 &active_proposals,
                 &supporting_docs,
-            )?;
+            );
             current_title = trimmed.trim_start_matches("## ").trim().to_string();
             current_domain_id.clear();
             current_truth.clear();
@@ -724,18 +808,72 @@ fn parse_domain_map(body: &str, engine: &GraphEngine) -> Result<()> {
     }
 
     commit_section(
-        engine,
+        &mut domains,
         &current_title,
         &current_domain_id,
         &current_truth,
         &active_proposals,
         &supporting_docs,
-    )?;
+    );
 
-    Ok(())
+    domains
 }
 
-/// Parse task.md to create task nodes from bulleted/numbered items.
+/// Parse docs/task.md rows into task nodes.
+///
+/// Identity, in order:
+/// - an explicit id written in the row, `<!-- id: my-task -->`
+///   (stored as `task:my-task`, `id_source = "explicit"`), which survives any
+///   edit to the row text;
+/// - otherwise `task:task-md-<hash of the row text>` (`id_source =
+///   "content"`), which survives inserting, removing or reordering rows.
+///
+/// Rows whose identity is ambiguous (two rows with the same text and no
+/// explicit id, or a repeated or malformed explicit id) are reported and not
+/// written, and any node already holding one of their candidate ids is left
+/// untouched. Old positional ids (`task:task-md-<n>`) are linked to their
+/// successor only when exactly one written row matches; otherwise they are
+/// reported and left untouched.
+fn parse_task_items(
+    body: &str,
+    engine: &GraphEngine,
+    seen: &mut HashSet<String>,
+    hold: &mut HashSet<String>,
+    report: &mut DocScanReport,
+) -> Result<()> {
+    let now = Utc::now();
+    let rows = collect_task_rows(body);
+
+    for row in &rows {
+        if let Some(reason) = &row.ambiguous {
+            hold.extend(row.held_ids.iter().cloned());
+            report
+                .ambiguous_task_rows
+                .push(format!("{} ({}): {}", row.id, reason, row.text));
+            continue;
+        }
+        claim_and_write(
+            engine,
+            seen,
+            report,
+            now,
+            ScannedNode {
+                id: &row.id,
+                kind: NodeKind::Task,
+                name: &row.text,
+                scanned: serde_json::json!({
+                    "section": row.section,
+                    "done": row.done,
+                    "id_source": if row.explicit { "explicit" } else { "content" },
+                }),
+                source: "docs/task.md",
+            },
+        )?;
+    }
+
+    map_legacy_task_ids(engine, &rows, seen, hold, report, now)
+}
+
 /// One checklist row of docs/task.md.
 struct TaskRow {
     id: String,
@@ -745,67 +883,56 @@ struct TaskRow {
     legacy_text: String,
     section: String,
     done: bool,
+    explicit: bool,
+    /// Why this row's identity is ambiguous; such rows are never written.
+    ambiguous: Option<String>,
+    /// Ids an ambiguous row could stand for, left untouched by the scan.
+    held_ids: Vec<String>,
 }
 
-/// Parse docs/task.md rows into task nodes with ids that do not depend on
-/// position: `task:task-md-<hash of the row text>`, with `-2`, `-3`… for
-/// repeated text. Inserting, removing or reordering rows never moves an id
-/// onto a different task. Old positional ids (`task:task-md-<n>`) are linked
-/// to their successor when exactly one row matches, and otherwise reported
-/// and left alone.
-fn parse_task_items(
-    body: &str,
-    engine: &GraphEngine,
-    seen: &mut HashSet<String>,
-    report: &mut DocScanReport,
-) -> Result<()> {
-    let now = Utc::now();
-    let rows = collect_task_rows(body);
+/// Pull an explicit id comment (`<!-- id: value -->`) out of a row. Returns
+/// the row text without the comment and the raw id, if any.
+fn take_explicit_id(text: &str) -> (String, Option<String>) {
+    let Some(open) = text.find("<!--") else {
+        return (text.to_string(), None);
+    };
+    let Some(close) = text[open..].find("-->").map(|i| open + i) else {
+        return (text.to_string(), None);
+    };
+    let inner = text[open + 4..close].trim();
+    let Some(value) = inner.strip_prefix("id:") else {
+        return (text.to_string(), None);
+    };
+    let rest = format!("{} {}", &text[..open], &text[close + 3..]);
+    let rest = rest.split_whitespace().collect::<Vec<_>>().join(" ");
+    (rest, Some(value.trim().to_string()))
+}
 
-    for row in &rows {
-        if seen.contains(row.id.as_str()) {
-            report
-                .id_collisions
-                .push(format!("{} (docs/task.md)", row.id));
-            continue;
-        }
-        let properties = merge_parsed_properties(
-            engine,
-            &row.id,
-            serde_json::json!({
-                "section": row.section,
-                "done": row.done,
-            }),
-        )?;
-        seen.insert(row.id.clone());
-        engine.upsert_node(&Node {
-            id: row.id.clone(),
-            kind: NodeKind::Task,
-            name: row.text.clone(),
-            properties,
-            file_path: Some("docs/task.md".into()),
-            worktree: String::new(),
-            created_at: now,
-            embedding: None,
-            embedding_model: None,
-            embedding_dims: None,
-            embedding_updated: None,
-            embedding_hash: None,
-            updated_at: now,
-        })?;
-    }
-
-    map_legacy_task_ids(engine, &rows, seen, report, now)
+fn explicit_task_id(value: &str) -> Option<String> {
+    let bare = value.strip_prefix("task:").unwrap_or(value);
+    let valid = !bare.is_empty()
+        && bare
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'));
+    // Explicit ids never take the shape of a generated one, so the two id
+    // spaces can not collide.
+    (valid && !bare.starts_with("task-md-")).then(|| format!("task:{bare}"))
 }
 
 fn collect_task_rows(body: &str) -> Vec<TaskRow> {
     use sha2::{Digest, Sha256};
 
-    let mut rows = Vec::new();
-    let mut occurrences: std::collections::HashMap<String, usize> =
-        std::collections::HashMap::new();
-    let mut current_section = String::new();
+    struct Raw {
+        text: String,
+        legacy_text: String,
+        section: String,
+        done: bool,
+        explicit: Option<String>,
+        key: String,
+    }
 
+    let mut raws = Vec::new();
+    let mut current_section = String::new();
     for line in body.lines() {
         let trimmed = line.trim();
         if trimmed.starts_with('#') {
@@ -820,37 +947,93 @@ fn collect_task_rows(body: &str) -> Vec<TaskRow> {
         }
 
         let done = trimmed.contains("[x]") || trimmed.contains("[X]");
-        let text = strip_task_marker(trimmed).to_string();
-        let legacy_text = trimmed
+        let (text, explicit) = take_explicit_id(strip_task_marker(trimmed));
+        let (legacy_line, _) = take_explicit_id(trimmed);
+        let legacy_text = legacy_line
             .trim_start_matches(|c: char| {
                 matches!(c, '-' | '*' | ' ' | '.' | '[' | ']' | 'x' | 'X') || c.is_ascii_digit()
             })
             .trim()
             .to_string();
-
         let key = text
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        let digest = format!("{:x}", Sha256::digest(key.as_bytes()));
-        let n = occurrences.entry(key).or_insert(0);
-        *n += 1;
-        let id = if *n == 1 {
-            format!("task:task-md-{}", &digest[..12])
-        } else {
-            format!("task:task-md-{}-{}", &digest[..12], n)
-        };
-
-        rows.push(TaskRow {
-            id,
+        raws.push(Raw {
             text,
             legacy_text,
             section: current_section.clone(),
             done,
+            explicit,
+            key,
         });
     }
-    rows
+
+    // Count content keys among rows without an explicit id, and explicit ids.
+    let mut key_counts: std::collections::HashMap<&str, usize> = Default::default();
+    let mut explicit_counts: std::collections::HashMap<String, usize> = Default::default();
+    for raw in &raws {
+        match raw.explicit.as_deref().and_then(explicit_task_id) {
+            Some(id) => *explicit_counts.entry(id).or_insert(0) += 1,
+            None if raw.explicit.is_none() => *key_counts.entry(&raw.key).or_insert(0) += 1,
+            None => {}
+        }
+    }
+
+    raws.iter()
+        .map(|raw| {
+            let digest = format!("{:x}", Sha256::digest(raw.key.as_bytes()));
+            let content_id = format!("task:task-md-{}", &digest[..12]);
+            let (id, explicit, ambiguous, held_ids) = match &raw.explicit {
+                Some(value) => match explicit_task_id(value) {
+                    Some(id) if explicit_counts.get(&id) == Some(&1) => (id, true, None, vec![]),
+                    Some(id) => {
+                        let n = explicit_counts.get(&id).copied().unwrap_or(0);
+                        (
+                            id.clone(),
+                            true,
+                            Some(format!("explicit id used by {n} rows")),
+                            vec![id],
+                        )
+                    }
+                    None => (
+                        format!("task:{value}"),
+                        true,
+                        Some("malformed explicit id".to_string()),
+                        vec![],
+                    ),
+                },
+                None => {
+                    let n = key_counts.get(raw.key.as_str()).copied().unwrap_or(0);
+                    if n == 1 {
+                        (content_id, false, None, vec![])
+                    } else {
+                        // Hold the base id and every suffixed id an earlier
+                        // build may have given these rows.
+                        let mut held = vec![content_id.clone()];
+                        held.extend((2..=n.max(2)).map(|i| format!("{content_id}-{i}")));
+                        (
+                            content_id,
+                            false,
+                            Some(format!("{n} rows share this text; add an explicit id")),
+                            held,
+                        )
+                    }
+                }
+            };
+            TaskRow {
+                id,
+                text: raw.text.clone(),
+                legacy_text: raw.legacy_text.clone(),
+                section: raw.section.clone(),
+                done: raw.done,
+                explicit,
+                ambiguous,
+                held_ids,
+            }
+        })
+        .collect()
 }
 
 /// Strip a list bullet and checkbox (`- [ ] `, `* [x] `) or a number
@@ -882,21 +1065,27 @@ fn is_legacy_task_id(id: &str) -> bool {
         .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
 }
 
-/// Link old positional task ids to their stable successor. The old node is
-/// never deleted, renumbered or reused: it gets `superseded_by` when exactly
-/// one row has its text, and `legacy_mapping = "unresolved"` with a reason
-/// otherwise. The successor records `legacy_ids`.
+/// Link old positional task ids to their stable successor. Every old node is
+/// held from source-missing flagging (its row now lives under the new id).
+/// When exactly one written row has its text, and no other old id claims that
+/// row, the old node gets `superseded_by` and the successor `legacy_ids`.
+/// Anything else is reported and the old node is not written at all.
 fn map_legacy_task_ids(
     engine: &GraphEngine,
     rows: &[TaskRow],
     seen: &HashSet<String>,
+    hold: &mut HashSet<String>,
     report: &mut DocScanReport,
     now: chrono::DateTime<Utc>,
 ) -> Result<()> {
-    let mut legacy: Vec<Node> = engine
+    let all_legacy: Vec<Node> = engine
         .query_nodes(Some(NodeKind::Task), None)?
         .into_iter()
         .filter(|n| n.worktree.is_empty() && is_legacy_task_id(&n.id))
+        .collect();
+    hold.extend(all_legacy.iter().map(|n| n.id.clone()));
+    let mut legacy: Vec<Node> = all_legacy
+        .into_iter()
         .filter(|n| n.properties.get("superseded_by").is_none())
         .collect();
     legacy.sort_by(|a, b| a.id.cmp(&b.id));
@@ -904,18 +1093,17 @@ fn map_legacy_task_ids(
         return Ok(());
     }
 
-    // How many legacy nodes point at each row, so two old ids never both
-    // claim one successor.
     let candidates: Vec<Vec<&TaskRow>> = legacy
         .iter()
         .map(|node| {
             let name = node.name.trim();
             rows.iter()
-                .filter(|r| seen.contains(&r.id))
                 .filter(|r| r.legacy_text == name || r.text == name)
                 .collect()
         })
         .collect();
+    // How many old nodes point at each row, so two old ids never both claim
+    // one successor.
     let mut claims: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for found in &candidates {
         if let [row] = found.as_slice() {
@@ -924,24 +1112,19 @@ fn map_legacy_task_ids(
     }
 
     for (node, found) in legacy.iter().zip(&candidates) {
-        let mut props = node.properties.as_object().cloned().unwrap_or_default();
         let outcome = match found.as_slice() {
+            [row] if row.ambiguous.is_some() || !seen.contains(&row.id) => {
+                Err("its row has no unambiguous id")
+            }
             [row] if claims.get(row.id.as_str()) == Some(&1) => Ok(*row),
-            [row] => Err(format!(
-                "more than one old id matches the row now at {}",
-                row.id
-            )),
-            [] => Err("no row in docs/task.md has this text".to_string()),
-            many => Err(format!(
-                "{} rows in docs/task.md have this text",
-                many.len()
-            )),
+            [_] => Err("more than one old id matches the same row"),
+            [] => Err("no row in docs/task.md has this text"),
+            _ => Err("several rows in docs/task.md have this text"),
         };
         match outcome {
             Ok(row) => {
+                let mut props = node.properties.as_object().cloned().unwrap_or_default();
                 props.insert("superseded_by".into(), row.id.clone().into());
-                props.insert("legacy_mapping".into(), "resolved".into());
-                props.remove("legacy_mapping_reason");
                 write_properties(engine, node, props, now)?;
 
                 if let Some(successor) = engine.get_node(&row.id)? {
@@ -963,16 +1146,9 @@ fn map_legacy_task_ids(
                 report.legacy_task_ids_mapped += 1;
             }
             Err(reason) => {
-                let unchanged = props.get("legacy_mapping").and_then(|v| v.as_str())
-                    == Some("unresolved")
-                    && props.get("legacy_mapping_reason").and_then(|v| v.as_str())
-                        == Some(reason.as_str());
-                if !unchanged {
-                    props.insert("legacy_mapping".into(), "unresolved".into());
-                    props.insert("legacy_mapping_reason".into(), reason.into());
-                    write_properties(engine, node, props, now)?;
-                }
-                report.legacy_task_ids_unresolved.push(node.id.clone());
+                report
+                    .legacy_task_ids_unresolved
+                    .push(format!("{} ({})", node.id, reason));
             }
         }
     }

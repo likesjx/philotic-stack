@@ -30,13 +30,20 @@ pub struct ScanResult {
     pub docs: usize,
     pub commits: usize,
     pub branches: usize,
-    /// Ledger nodes whose source file or row is gone: kept, flagged `source_missing`.
+    /// Doc-scan nodes whose source file or row is gone: kept, flagged
+    /// `source_missing`. A doc scan never deletes a node.
     pub ledger_marked_missing: usize,
-    /// Ids not written because an earlier file or row in this scan claimed them.
+    /// Ids not written because another source holds them (an earlier file or
+    /// row in this scan, or the file the node is bound to).
     pub id_collisions: Vec<String>,
+    /// `id.field` kept as stored because it was changed in the graph since
+    /// the scan last wrote it.
+    pub field_conflicts: Vec<String>,
+    /// docs/task.md rows with an ambiguous identity, not written.
+    pub ambiguous_task_rows: Vec<String>,
     /// Old positional task.md ids linked to their stable successor.
     pub legacy_task_ids_mapped: usize,
-    /// Old positional task.md ids with no single matching row, left as they are.
+    /// Old positional task.md ids with no single matching row, left untouched.
     pub legacy_task_ids_unresolved: Vec<String>,
     /// Edges without the scan tag (authored, or written before tagging). A
     /// scan never clears these; pruning stale ones is an explicit step.
@@ -183,6 +190,8 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         branches,
         ledger_marked_missing: doc_report.ledger_marked_missing,
         id_collisions: doc_report.id_collisions,
+        field_conflicts: doc_report.field_conflicts,
+        ambiguous_task_rows: doc_report.ambiguous_task_rows,
         legacy_task_ids_mapped: doc_report.legacy_task_ids_mapped,
         legacy_task_ids_unresolved: doc_report.legacy_task_ids_unresolved,
         untagged_edges_kept: engine.count_untagged_edges().unwrap_or(0),

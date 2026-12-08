@@ -471,10 +471,14 @@ fn test_deleted_source_marks_ledger_node_instead_of_deleting() {
     let still = engine.get_node("task:beta-task").unwrap().unwrap();
     assert_eq!(still.properties["source_missing_since"], since);
 
-    // Reference docs keep clear-and-rebuild: a deleted reference doc goes away.
+    // Reference docs are never deleted either: flagged the same way.
     std::fs::remove_file(root.path().join("docs/reference-note.md")).unwrap();
     scan(root.path(), &engine);
-    assert!(engine.get_node("doc:reference-note").unwrap().is_none());
+    let note = engine
+        .get_node("doc:reference-note")
+        .unwrap()
+        .expect("a scan never deletes a doc node");
+    assert_eq!(note.properties["source_missing"], true);
 
     write_task_doc(root.path(), "beta-task", "open", None);
     scan(root.path(), &engine);
@@ -674,7 +678,11 @@ fn task_id_named(engine: &GraphEngine, name: &str) -> String {
         .query_nodes(Some(NodeKind::Task), None)
         .unwrap()
         .into_iter()
-        .filter(|n| n.name == name && n.properties.get("source_missing").is_none())
+        .filter(|n| {
+            n.name == name
+                && n.properties.get("source_missing").is_none()
+                && n.properties.get("superseded_by").is_none()
+        })
         .collect();
     assert_eq!(matches.len(), 1, "expected one live task named {name:?}");
     matches[0].id.clone()
@@ -726,22 +734,84 @@ fn test_task_md_ids_stay_with_their_task_when_rows_move() {
         );
     }
 
-    // Two rows with the same text get distinct ids.
-    write_task_md(root.path(), "# Now\n- [ ] Same text\n- [ ] Same text\n");
-    scan(root.path(), &engine);
-    let same: Vec<_> = engine
+    // A row whose text now repeats has an ambiguous identity: neither row is
+    // written, and the node that held that text is left exactly as it was.
+    let ship_id = task_id_named(&engine, "Ship the fix");
+    let ship_before = engine.get_node(&ship_id).unwrap().unwrap();
+    write_task_md(
+        root.path(),
+        "# Now\n- [ ] Ship the fix\n- [ ] Ship the fix\n- [ ] Urgent new thing\n",
+    );
+    let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+    assert_eq!(report.ambiguous_task_rows.len(), 2);
+    let ship_after = engine.get_node(&ship_id).unwrap().unwrap();
+    assert_eq!(ship_after.properties, ship_before.properties);
+    assert_eq!(ship_after.updated_at, ship_before.updated_at);
+    let same = engine
         .query_nodes(Some(NodeKind::Task), None)
         .unwrap()
         .into_iter()
-        .filter(|n| n.name == "Same text")
-        .collect();
-    assert_eq!(same.len(), 2);
-    assert_ne!(same[0].id, same[1].id);
+        .filter(|n| n.name == "Ship the fix")
+        .count();
+    assert_eq!(same, 1, "no new node for an ambiguous row");
 
     // A removed row is kept and flagged, not deleted.
     let removed = engine.get_node(&docs_id).unwrap().unwrap();
     assert_eq!(removed.properties["source_missing"], true);
     assert_eq!(removed.properties["owner"], "agent:theo");
+}
+
+/// An explicit id in the row (`<!-- id: ... -->`) is the task's identity: it
+/// survives any edit to the row text, and it settles repeated text.
+#[test]
+fn test_explicit_task_ids_survive_text_edits() {
+    let root = tempfile::tempdir().unwrap();
+    write_task_md(
+        root.path(),
+        "# Now\n- [ ] Ship the fix <!-- id: ship-fix -->\n- [ ] Same text <!-- id: same-a -->\n- [ ] Same text <!-- id: same-b -->\n",
+    );
+    let engine = GraphEngine::open(":memory:").unwrap();
+    let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+    assert!(report.ambiguous_task_rows.is_empty());
+
+    let node = engine.get_node("task:ship-fix").unwrap().unwrap();
+    assert_eq!(
+        node.name, "Ship the fix",
+        "the id comment is not part of the name"
+    );
+    assert_eq!(node.properties["id_source"], "explicit");
+    assert!(engine.get_node("task:same-a").unwrap().is_some());
+    assert!(engine.get_node("task:same-b").unwrap().is_some());
+
+    let mut owned = node.clone();
+    owned
+        .properties
+        .as_object_mut()
+        .unwrap()
+        .insert("owner".into(), serde_json::json!("agent:theo"));
+    engine.upsert_node(&owned).unwrap();
+
+    write_task_md(
+        root.path(),
+        "# Later\n- [x] Ship the fix for scans <!-- id: ship-fix -->\n",
+    );
+    scan(root.path(), &engine);
+    let edited = engine.get_node("task:ship-fix").unwrap().unwrap();
+    assert_eq!(edited.name, "Ship the fix for scans");
+    assert_eq!(edited.properties["done"], true);
+    assert_eq!(edited.properties["owner"], "agent:theo");
+    assert!(edited.properties.get("source_missing").is_none());
+
+    // A repeated explicit id is ambiguous: reported, and the node untouched.
+    write_task_md(
+        root.path(),
+        "# Later\n- [ ] One <!-- id: ship-fix -->\n- [ ] Two <!-- id: ship-fix -->\n",
+    );
+    let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+    assert_eq!(report.ambiguous_task_rows.len(), 2);
+    let held = engine.get_node("task:ship-fix").unwrap().unwrap();
+    assert_eq!(held.name, "Ship the fix for scans");
+    assert!(held.properties.get("source_missing").is_none());
 }
 
 /// Old positional ids (task:task-md-<n>) are linked to their successor when
@@ -781,7 +851,7 @@ fn test_legacy_positional_task_ids_are_mapped_or_reported_never_reassigned() {
     assert_eq!(report.legacy_task_ids_mapped, 1);
     assert_eq!(
         report.legacy_task_ids_unresolved,
-        vec!["task:task-md-2".to_string()]
+        vec!["task:task-md-2 (no row in docs/task.md has this text)".to_string()]
     );
 
     let ship = task_id_named(&engine, "Ship the fix");
@@ -792,7 +862,10 @@ fn test_legacy_positional_task_ids_are_mapped_or_reported_never_reassigned() {
         old.properties["owner"], "agent:felix",
         "old node kept as it was"
     );
-    assert_eq!(old.properties["source_missing"], true);
+    assert!(
+        old.properties.get("source_missing").is_none(),
+        "its row lives on under the new id"
+    );
     let successor = engine.get_node(&ship).unwrap().unwrap();
     assert_eq!(
         successor.properties["legacy_ids"],
@@ -804,8 +877,12 @@ fn test_legacy_positional_task_ids_are_mapped_or_reported_never_reassigned() {
         orphan.name, "A row that was deleted",
         "never renamed onto another row"
     );
-    assert_eq!(orphan.properties["legacy_mapping"], "unresolved");
-    assert_eq!(orphan.properties["owner"], "agent:felix");
+    assert_eq!(
+        orphan.properties,
+        serde_json::json!({"section": "Now", "done": false, "owner": "agent:felix"}),
+        "an unresolved old id is reported only, never written"
+    );
+    assert_eq!(orphan.updated_at, now);
 
     // No scan ever writes a positional id again.
     scan(root.path(), &engine);
@@ -841,12 +918,102 @@ fn test_two_files_claiming_one_id_are_reported_not_flipped() {
         let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
         assert_eq!(
             report.id_collisions,
-            vec!["doc:shared-id (docs/b-second.md)".to_string()]
+            vec![
+                "doc:shared-id (docs/b-second.md: an earlier source in this scan claimed it)"
+                    .to_string()
+            ]
         );
         let node = engine.get_node("doc:shared-id").unwrap().unwrap();
         assert_eq!(node.name, "a-first");
         assert_eq!(node.file_path.as_deref(), Some("docs/a-first.md"));
     }
+}
+
+/// A node stays bound to the file it was first scanned from. Adding a file
+/// that sorts earlier and claims the same id can not take the record over.
+#[test]
+fn test_new_file_can_not_take_over_an_existing_record() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("docs")).unwrap();
+    let write = |name: &str| {
+        std::fs::write(
+            root.path().join(format!("docs/{name}.md")),
+            format!(
+                "---\ntitle: {name}\ndoc_type: proposal\nproposal_id: shared-id\n---\n# {name}\n"
+            ),
+        )
+        .unwrap();
+    };
+    write("b-original");
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    write("a-newcomer");
+    for _ in 0..2 {
+        let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+        assert_eq!(
+            report.id_collisions,
+            vec!["doc:shared-id (docs/a-newcomer.md: bound to docs/b-original.md)".to_string()]
+        );
+        let node = engine.get_node("doc:shared-id").unwrap().unwrap();
+        assert_eq!(node.name, "b-original");
+        assert_eq!(node.file_path.as_deref(), Some("docs/b-original.md"));
+        assert!(node.properties.get("source_missing").is_none());
+    }
+}
+
+/// A field changed in the graph is kept even when the file changes later,
+/// and the difference is reported. A field nobody edited follows the file.
+#[test]
+fn test_graph_edited_field_is_kept_and_reported_unedited_field_follows_file() {
+    let root = ledger_fixture();
+    let write = |status: &str, domain: &str| {
+        std::fs::write(
+            root.path().join("docs/beta-task.md"),
+            format!(
+                "---\ntitle: beta-task\ndoc_type: task\nstatus: {status}\ndomain: {domain}\n---\n# beta-task\n"
+            ),
+        )
+        .unwrap();
+    };
+    write("open", "graph");
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    let mut task = engine.get_node("task:beta-task").unwrap().unwrap();
+    task.properties
+        .as_object_mut()
+        .unwrap()
+        .insert("status".into(), serde_json::json!("blocked"));
+    engine.upsert_node(&task).unwrap();
+
+    write("accepted", "graph-engine");
+    let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+    let node = engine.get_node("task:beta-task").unwrap().unwrap();
+    assert_eq!(node.properties["status"], "blocked", "graph edit kept");
+    assert!(report
+        .field_conflicts
+        .contains(&"task:beta-task.status".to_string()));
+    assert_eq!(
+        node.properties["domain"], "graph-engine",
+        "a field nobody edited follows the file"
+    );
+
+    // Once someone sets the stored value to match the file, the scan owns it
+    // again and later file changes apply.
+    let mut aligned = node.clone();
+    aligned
+        .properties
+        .as_object_mut()
+        .unwrap()
+        .insert("status".into(), serde_json::json!("accepted"));
+    engine.upsert_node(&aligned).unwrap();
+    scan(root.path(), &engine);
+    write("done", "graph-engine");
+    let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+    assert!(report.field_conflicts.is_empty());
+    let node = engine.get_node("task:beta-task").unwrap().unwrap();
+    assert_eq!(node.properties["status"], "done");
 }
 
 /// An authored link that happens to match a frontmatter reference is not

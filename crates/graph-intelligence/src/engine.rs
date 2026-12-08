@@ -18,6 +18,10 @@ pub const LEDGER_KINDS: &[NodeKind] = &[
     NodeKind::Agent,
 ];
 
+/// Every node kind the doc scan writes. None of them is ever deleted by a
+/// scan; see [`GraphEngine::mark_ledger_sources`].
+pub const DOC_SCAN_KINDS_SQL: &str = "'proposal','seam','task','document','domain','skill','sver'";
+
 /// `origin` property the doc scanner puts on the edges it derives from
 /// frontmatter, so a rescan can tell them from edges agents wrote.
 pub const SCAN_EDGE_ORIGIN: &str = "scan";
@@ -884,68 +888,44 @@ impl GraphEngine {
         Ok(())
     }
 
-    /// Prepare for a doc rescan.
-    ///
-    /// Reference doc kinds (domain, document, skill, sver) are rebuilt from
-    /// disk: their file-backed nodes are cleared so renamed or deleted files do
-    /// not linger as ghosts.
-    ///
-    /// Ledger kinds (proposal, seam, task, plus the graph-only decision,
-    /// session, workstream and agent) are never deleted. The scan upserts them,
-    /// so status, owners, notes and `created_at` written by agents survive, and
-    /// [`GraphEngine::mark_ledger_sources`] flags the ones whose file is gone.
-    ///
-    /// A node with no `file_path` was authored directly in the graph and is not
-    /// reproducible from disk, so it is never touched here either.
+    /// Before a doc scan: drop the scanner's own edges (origin=scan) touching
+    /// file-backed doc-scan nodes, so they are recreated from the files and a
+    /// removed reference disappears. No node is deleted and no authored edge
+    /// is touched; a node whose file is gone is flagged by
+    /// [`Self::mark_ledger_sources`] instead.
     pub fn clear_scanned_doc_nodes(&self) -> Result<()> {
-        let rebuilt_kinds = "'domain','document','skill','sver'";
-        let ledger = ledger_kinds_sql();
-        let rebuilt_nodes = format!(
-            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({rebuilt_kinds}) \
+        let file_backed = format!(
+            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({DOC_SCAN_KINDS_SQL}) \
              AND file_path IS NOT NULL AND file_path != ''"
         );
-        let file_backed_ledger = format!(
-            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({ledger}) \
-             AND file_path IS NOT NULL AND file_path != ''"
-        );
-        // Only scanner edges (origin=scan) are cleared; they are recreated
-        // from the files, so a removed reference disappears. Every other edge
-        // was authored in the graph and stays, even if its endpoint is a
-        // reference doc being rebuilt under the same id.
         self.conn.execute(
             &format!(
-                "DELETE FROM edges WHERE (source_id IN ({rebuilt_nodes}) \
-                 OR target_id IN ({rebuilt_nodes}) \
-                 OR source_id IN ({file_backed_ledger}) \
-                 OR target_id IN ({file_backed_ledger})) \
+                "DELETE FROM edges WHERE (source_id IN ({file_backed}) \
+                 OR target_id IN ({file_backed})) \
                  AND json_extract(properties, '$.origin') = '{SCAN_EDGE_ORIGIN}'"
-            ),
-            [],
-        )?;
-        self.conn.execute(
-            &format!(
-                "DELETE FROM nodes WHERE worktree = '' AND kind IN ({rebuilt_kinds}) \
-                 AND file_path IS NOT NULL AND file_path != ''"
             ),
             [],
         )?;
         Ok(())
     }
 
-    /// After a doc scan, flag file-backed proposal, seam and task nodes whose
-    /// source the scan did not see (`source_missing`, `source_missing_since`)
-    /// instead of deleting them, and clear the flag from ones seen again.
+    /// After a doc scan, flag file-backed doc-scan nodes whose source the
+    /// scan did not see (`source_missing`, `source_missing_since`) instead of
+    /// deleting them, and clear the flag from ones seen again. Ids in `hold`
+    /// (identities the scan found ambiguous) are left exactly as they are.
+    /// Only those two keys and `updated_at` are ever written.
     /// Returns (newly marked, cleared).
     pub fn mark_ledger_sources(
         &self,
         seen: &std::collections::HashSet<String>,
+        hold: &std::collections::HashSet<String>,
         now: DateTime<Utc>,
     ) -> Result<(usize, usize)> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT id, properties FROM nodes WHERE worktree = '' \
-             AND kind IN ('proposal','seam','task') \
-             AND file_path IS NOT NULL AND file_path != ''",
-        )?;
+             AND kind IN ({DOC_SCAN_KINDS_SQL}) \
+             AND file_path IS NOT NULL AND file_path != ''"
+        ))?;
         let rows: Vec<(String, String)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<std::result::Result<_, _>>()?;
@@ -953,6 +933,9 @@ impl GraphEngine {
 
         let (mut marked, mut cleared) = (0, 0);
         for (id, raw) in rows {
+            if hold.contains(&id) {
+                continue;
+            }
             let mut props: serde_json::Map<String, serde_json::Value> =
                 serde_json::from_str(&raw).unwrap_or_default();
             let flagged = props
