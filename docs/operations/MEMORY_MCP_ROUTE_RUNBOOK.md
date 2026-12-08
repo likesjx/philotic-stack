@@ -181,3 +181,71 @@ script recreates it at boot. Undo: recreate the table with the rule above.
 The iptables accept stays useful once the guard is gone. Its undo is
 `sudo iptables -D INPUT -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT`
 and deleting line 72 from `/etc/iptables/rules.v4`.
+
+## Step 0b: the 500 after the proxy rule (found 2026-12-08 04:25 UTC)
+
+With the proxy-only accept added to the guard (handle 3, Jared's yes), Traefik
+reaches 172.18.0.1:19101 and the public route returns 500. Cause: every
+certificate on the Traefik-to-pilot hop has expired.
+
+| File | Subject | Valid until |
+|---|---|---|
+| `ca.crt` (both sides, same file) | CN=Philotic native pilot CA | 2026-11-09 |
+| `/etc/traefik/native-memory-client/traefik.crt` | CN=native-pilot-traefik, clientAuth | 2026-11-04 |
+| `/opt/philotic/native-memory-pilot/config/membrane.crt` | CN=native-pilot-membrane, serverAuth, SAN IP:172.18.0.1 | 2026-11-04 |
+
+Everything else checks out: same CA on both sides, the SAN matches, and the
+pilot's `allowed_client_sha256` pin equals the old `traefik.crt` fingerprint.
+`openssl s_client` from Traefik's network namespace fails with
+"certificate has expired". `insecureSkipVerify` would not help, because the
+pilot also rejects the expired client certificate. No script in this repo
+issues these certificates, and the 2-day and 7-day lifetimes look like a
+deliberate short test window.
+
+### Proposed reissue (needs Jared's yes; creates keys and restarts the pilot guest)
+
+Run as root on jane-vps. Keys are generated there and never leave it; nothing
+prints key material. Match the old key type (`openssl x509 -noout -text` on the
+old cert shows it); P-256 is shown here.
+
+```sh
+set -eu
+umask 077
+T=$(date -u +%Y%m%d%H%M)
+D=/root/native-pilot-pki-$T; mkdir -p "$D"; cd "$D"
+P=/opt/philotic/native-memory-pilot/config
+C=/etc/traefik/native-memory-client
+cp -a "$P" "$P.bak.$T"; cp -a "$C" "$C.bak.$T"
+
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -keyout ca.key -out ca.crt -days 30 -subj "/CN=Philotic native pilot CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+
+leaf() { # name cn eku [san]
+  openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+    -keyout "$1.key" -out "$1.csr" -subj "/CN=$2"
+  { echo "basicConstraints=critical,CA:FALSE"; echo "keyUsage=critical,digitalSignature"
+    echo "extendedKeyUsage=$3"; [ -n "${4:-}" ] && echo "subjectAltName=$4"; } > "$1.ext"
+  openssl x509 -req -in "$1.csr" -CA ca.crt -CAkey ca.key -CAcreateserial \
+    -days 30 -out "$1.crt" -extfile "$1.ext"
+}
+leaf membrane native-pilot-membrane serverAuth IP:172.18.0.1
+leaf traefik native-pilot-traefik clientAuth
+
+openssl verify -CAfile ca.crt membrane.crt traefik.crt
+PIN=$(openssl x509 -in traefik.crt -outform DER | sha256sum | cut -d' ' -f1)
+```
+
+Then install, keeping each file's old owner and mode (`stat` the old file first):
+the CA, `membrane.crt` and `membrane.key` into `$P` at the paths `tls.json`
+names; the CA, `traefik.crt` and `traefik.key` into `$C`; set
+`allowed_client_sha256` in `tls.json` to `["$PIN"]`. Restart the
+`mcp-membrane-native-memory-pilot` guest (the hotel respawns it within 5 s), then
+`touch /home/deploy/traefik/dynamic/native-memory-pilot.yml` so Traefik reloads
+the transport. Check: the metadata URL returns 200 and an unauthenticated POST
+returns 401.
+
+Undo: copy `$P.bak.$T` and `$C.bak.$T` back, restart the guest, touch the
+Traefik file. The CA key stays in `/root/native-pilot-pki-$T` (root only) for
+the next reissue; who holds it is part of the production approval for
+"proxy certificate custody".
