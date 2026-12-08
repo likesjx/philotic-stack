@@ -1708,9 +1708,11 @@ mod tests {
     fn embeddings_survive_destructive_rescan() {
         let engine = GraphEngine::open(":memory:").unwrap();
         let now = chrono::Utc::now();
+        // A rebuilt (non-ledger) kind: ledger kinds are never cleared, so
+        // they keep their embedding without a snapshot.
         let mk = |embedding: Option<Vec<f32>>| Node {
             id: "doc:proposal-a".into(),
-            kind: NodeKind::Proposal,
+            kind: NodeKind::Document,
             name: "Proposal A".into(),
             properties: serde_json::json!({}),
             file_path: None,
