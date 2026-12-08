@@ -37,6 +37,16 @@ This is the standard flow for an agent picking up and completing work:
 The flow ends at `session_close`. Do not scan afterwards — see
 [Scan Policy](#scan-policy-manual-only).
 
+⚠️ **CRITICAL**: Before calling `session_start`, you MUST verify the seam exists and follow the full session protocol. See the `session-hygiene` skill for the complete agent session protocol. Failure to follow this protocol creates orphaned workstreams and breaks the coordination system.
+
+Use `graph_agent_dashboard` at any time to see who else is working and on what.
+
+**Telemetry**: for seam-scoped implementation slices, prefer a measured harness
+trial over a bare `session_start` — `just harness-trial-start <seam-id>` claims
+the work AND records per-slice tokens/elapsed/lines telemetry; close it at
+slice end with `just harness-trial-close completed <verification-level>`.
+Mechanics live in the `sver-harness` skill.
+
 ## Scan Policy (manual only)
 
 - **Agents never run graph scans**: not `graph_scan`, not `phil graph scan`, not
@@ -47,17 +57,7 @@ The flow ends at `session_close`. Do not scan afterwards — see
 - The existing 6-hourly scheduled scan stays for now.
 
 The scan entries in the tool, CLI, REST and maintenance references below
-describe what exists; they do not permit agents to run it.
-
-⚠️ **CRITICAL**: Before calling `session_start`, you MUST verify the seam exists and follow the full session protocol. See the `session-hygiene` skill for the complete agent session protocol. Failure to follow this protocol creates orphaned workstreams and breaks the coordination system.
-
-Use `graph_agent_dashboard` at any time to see who else is working and on what.
-
-**Telemetry**: for seam-scoped implementation slices, prefer a measured harness
-trial over a bare `session_start` — `just harness-trial-start <seam-id>` claims
-the work AND records per-slice tokens/elapsed/lines telemetry; close it at
-slice end with `just harness-trial-close completed <verification-level>`.
-Mechanics live in the `sver-harness` skill.
+describe what exists; they do not permit agents to run them.
 
 ## Available Tools (MCP)
 
