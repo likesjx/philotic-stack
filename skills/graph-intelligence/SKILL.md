@@ -32,8 +32,22 @@ This is the standard flow for an agent picking up and completing work:
 6. graph_advance_verification → move SVER state (e.g. proposed → test-green)
 7. graph_decide              → record what you did and why
 8. session_close             → release claim, visible on dashboard
-9. graph_scan                → update the graph with your changes (auto-persists PlantUML diagrams)
 ```
+
+The flow ends at `session_close`. Do not scan afterwards — see
+[Scan Policy](#scan-policy-manual-only).
+
+## Scan Policy (manual only)
+
+- **Agents never run graph scans**: not `graph_scan`, not `phil graph scan`, not
+  any other scan command. This includes `POST /api/scan` and recipes that scan,
+  such as `just intel-graph-maintain`.
+- Use the graph MCP tools instead to read and update the graph.
+- **Only Jared runs a scan**, by hand.
+- The existing 6-hourly scheduled scan stays for now.
+
+The scan entries in the tool, CLI, REST and maintenance references below
+describe what exists; they do not permit agents to run it.
 
 ⚠️ **CRITICAL**: Before calling `session_start`, you MUST verify the seam exists and follow the full session protocol. See the `session-hygiene` skill for the complete agent session protocol. Failure to follow this protocol creates orphaned workstreams and breaks the coordination system.
 
@@ -192,7 +206,9 @@ approval exists for the target — manual for the first ~10 ideas):
 7. **Record**: `graph_decide` → trace what you did and why
 8. **Advance verification**: `graph_advance_verification` → move SVER state
 9. **Release**: `session_close` → release the workstream claim
-10. **Rescan**: `graph_scan` → update the graph (auto-persists PlantUML diagrams)
+
+Do not rescan at the end of a session: agents never run graph scans
+([Scan Policy](#scan-policy-manual-only)).
 
 ## Decision Recording
 
