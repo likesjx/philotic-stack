@@ -54,6 +54,10 @@ pub struct DocScanReport {
     /// docs/task.md rows that share their text with another row and carry no
     /// explicit id. Their identity is ambiguous, so they are not written.
     pub ambiguous_task_rows: Vec<String>,
+    /// Scanner edges no longer derived from the files, flagged
+    /// `source_missing` (only when this scan ran on its own; a full scan
+    /// reports them for all scanners).
+    pub scan_edges_marked_missing: usize,
     /// Old positional task.md ids linked to their stable successor.
     pub legacy_task_ids_mapped: usize,
     /// Old positional task.md ids with no single matching row. They are
@@ -73,9 +77,10 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
     // Ids whose identity is ambiguous: reported only, never written or flagged.
     let mut hold: HashSet<String> = HashSet::new();
 
-    // Drop the scanner's own edges so removed references disappear. No node
-    // is deleted and no authored edge is touched.
-    engine.clear_scanned_doc_nodes()?;
+    // Record what this scan writes, unless an outer full scan already does.
+    // Nothing is cleared up front: whatever the scan no longer sees is
+    // flagged at the end instead of deleted.
+    let owns_scan = engine.begin_scan();
 
     // Collect all .md files from multiple scan roots
     let scan_dirs = ["docs", "skills", "workflows"];
@@ -405,6 +410,22 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<DocScanReport> {
     }
 
     let (marked, cleared) = engine.mark_ledger_sources(&seen, &hold, now)?;
+    if owns_scan {
+        let tracker = engine.end_scan();
+        let doc_nodes = format!(
+            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({}) \
+             AND file_path IS NOT NULL AND file_path != ''",
+            crate::engine::DOC_SCAN_KINDS_SQL
+        );
+        report.scan_edges_marked_missing = engine.mark_unseen_scan_edges(
+            &format!(
+                "worktree = ?1 AND (source_id IN ({doc_nodes}) OR target_id IN ({doc_nodes}))"
+            ),
+            "",
+            &tracker.edges,
+            now,
+        )?;
+    }
     if marked > 0 || cleared > 0 {
         eprintln!(
             "[scan] ledger sources: {} newly missing (kept, flagged source_missing), {} found again",
@@ -465,27 +486,14 @@ struct ScannedNode<'a> {
     source: &'a str,
 }
 
-/// Property holding a short hash of each value the scan last wrote, so the
-/// next scan can tell a value the file still owns from one written in the
-/// graph since.
-pub const SCAN_BASELINE_KEY: &str = "scan_baseline";
-
-fn value_hash(value: &serde_json::Value) -> String {
-    use sha2::{Digest, Sha256};
-    format!("{:x}", Sha256::digest(value.to_string().as_bytes()))[..16].to_string()
-}
-
 /// Write one scanned node without overwriting anything it does not own.
 ///
 /// - Source binding: a node that already has a `file_path` keeps it. Another
 ///   file or row claiming the same id is reported, never written, so adding
 ///   a file can not take over an existing record. Within one scan the first
 ///   claim (sorted file order) wins.
-/// - Field ownership: each scanned field is written only when the stored
-///   value is absent, already equal, or still the value the scan last wrote
-///   (tracked in [`SCAN_BASELINE_KEY`]). Anything else was changed in the
-///   graph and is kept, and the conflict is reported. Keys the file does not
-///   declare are never touched, and neither is `created_at`.
+/// - Field ownership: see [`GraphEngine::upsert_scanned_node`]. A value
+///   changed in the graph is kept and reported in `field_conflicts`.
 ///
 /// Returns whether the node was written (and so counts as seen).
 fn claim_and_write(
@@ -514,78 +522,11 @@ fn claim_and_write(
         return Ok(false);
     }
 
-    let mut props = existing
-        .as_ref()
-        .and_then(|n| n.properties.as_object().cloned())
-        .unwrap_or_default();
-    let mut baseline = props
-        .get(SCAN_BASELINE_KEY)
-        .and_then(|v| v.as_object().cloned())
-        .unwrap_or_default();
-
-    // Decide one field: Some(new value) to write, None to keep what is stored.
-    let mut decide =
-        |key: &str, stored: Option<&serde_json::Value>, scanned: &serde_json::Value| {
-            let new_hash = value_hash(scanned);
-            let outcome = match stored {
-                None => Some(scanned.clone()),
-                Some(current) if value_hash(current) == new_hash => None,
-                Some(current)
-                    if baseline.get(key).and_then(|h| h.as_str())
-                        == Some(value_hash(current).as_str()) =>
-                {
-                    Some(scanned.clone())
-                }
-                Some(_) => {
-                    report.field_conflicts.push(format!("{}.{}", node.id, key));
-                    return None;
-                }
-            };
-            baseline.insert(key.to_string(), new_hash.into());
-            outcome
-        };
-
-    let stored_name = existing
-        .as_ref()
-        .map(|n| serde_json::Value::from(n.name.clone()));
-    let name = match decide("@name", stored_name.as_ref(), &node.name.into()) {
-        Some(v) => v.as_str().unwrap_or(node.name).to_string(),
-        None => existing
-            .as_ref()
-            .map(|n| n.name.clone())
-            .unwrap_or_else(|| node.name.to_string()),
-    };
-    let stored_kind = existing
-        .as_ref()
-        .map(|n| serde_json::Value::from(n.kind.as_str()));
-    let kind = match decide("@kind", stored_kind.as_ref(), &node.kind.as_str().into()) {
-        Some(_) => node.kind,
-        None => existing.as_ref().map(|n| n.kind).unwrap_or(node.kind),
-    };
-    if let Some(scanned) = node.scanned.as_object() {
-        for (key, value) in scanned {
-            if is_missing_value(value) {
-                // The file says nothing here; never blank a stored value.
-                if !props.contains_key(key) {
-                    props.insert(key.clone(), value.clone());
-                }
-                continue;
-            }
-            if let Some(v) = decide(key, props.get(key), value) {
-                props.insert(key.clone(), v);
-            }
-        }
-    }
-    props.insert(
-        SCAN_BASELINE_KEY.into(),
-        serde_json::Value::Object(baseline),
-    );
-
-    engine.upsert_node(&Node {
+    let conflicts = engine.upsert_scanned_node(&Node {
         id: node.id.to_string(),
-        kind,
-        name,
-        properties: serde_json::Value::Object(props),
+        kind: node.kind,
+        name: node.name.to_string(),
+        properties: node.scanned,
         file_path: Some(node.source.to_string()),
         worktree: String::new(),
         created_at: now,
@@ -596,18 +537,9 @@ fn claim_and_write(
         embedding_hash: None,
         updated_at: now,
     })?;
+    report.field_conflicts.extend(conflicts);
     seen.insert(node.id.to_string());
     Ok(true)
-}
-
-fn is_missing_value(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::Null => true,
-        serde_json::Value::String(s) => s.is_empty(),
-        serde_json::Value::Array(items) => items.is_empty(),
-        serde_json::Value::Object(map) => map.is_empty(),
-        _ => false,
-    }
 }
 
 /// Parse YAML frontmatter delimited by `---` lines.

@@ -229,7 +229,7 @@ fn test_graph_authored_doc_content_survives_rescan() {
 
 /// A doc-kind node authored directly in the graph (via `graph_create_node`) has
 /// no backing file, so the scanner's on-disk rebuild loop can never recreate it.
-/// `clear_scanned_doc_nodes` must therefore leave it — and its edges — alone.
+/// A scan must therefore leave it — and its edges — alone.
 /// Regression: before the `file_path IS NOT NULL` guard, such nodes were deleted
 /// permanently and silently by the next scan (including the 6h freshness run).
 #[test]
@@ -535,14 +535,27 @@ fn test_authored_edges_survive_and_scan_edges_follow_frontmatter() {
         edges
             .iter()
             .any(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::DependsOn),
-        "agent edge from a task to a rebuilt reference doc must survive"
+        "agent edge from a task to a reference doc must survive"
     );
-    assert!(
-        !edges
-            .iter()
-            .any(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::References),
-        "a scanner edge whose frontmatter line was removed must go"
+    let stale = edges
+        .iter()
+        .find(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::References)
+        .expect("a scan never deletes an edge, even its own");
+    assert_eq!(
+        stale.properties["source_missing"], true,
+        "a scanner edge whose frontmatter line was removed is flagged"
     );
+
+    // Putting the line back clears the flag.
+    write_task_doc(root.path(), "alpha-task", "open", Some("reference-note.md"));
+    scan(root.path(), &engine);
+    let back = engine
+        .get_edges_from("task:alpha-task")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::References)
+        .unwrap();
+    assert!(back.properties.get("source_missing").is_none());
 }
 
 /// task.md and SEAM_REGISTRY rows keep agent-written properties too.
@@ -590,85 +603,117 @@ fn test_parsed_task_and_seam_rows_keep_agent_properties() {
     assert_eq!(seam.properties["domain"], "graph");
 }
 
-/// clear_worktree still prunes code nodes, but never a ledger node or an
-/// edge that touches one, even when a caller tagged them with the worktree.
+/// A full scan deletes nothing. Code that left the source is kept and
+/// flagged, the scanner's edge to it is kept and flagged, authored
+/// properties and links on code nodes survive, and code that comes back
+/// loses the flag.
 #[test]
-fn test_clear_worktree_prunes_code_but_keeps_ledger_nodes() {
-    let engine = GraphEngine::open(":memory:").unwrap();
-    let now = chrono::Utc::now();
-    let node = |id: &str, kind: NodeKind| Node {
-        id: id.into(),
-        kind,
-        name: id.into(),
-        properties: serde_json::json!({}),
-        file_path: Some("x".into()),
-        worktree: "develop".into(),
-        created_at: now,
-        updated_at: now,
-        embedding: None,
-        embedding_model: None,
-        embedding_dims: None,
-        embedding_updated: None,
-        embedding_hash: None,
+fn test_full_scan_flags_removed_code_instead_of_deleting() {
+    let root = tempfile::tempdir().unwrap();
+    let src = root.path().join("crates/demo/src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        root.path().join("crates/demo/Cargo.toml"),
+        "[package]\nname = \"demo\"\n",
+    )
+    .unwrap();
+    let write_lib = |with_gone: bool| {
+        let gone = if with_gone { "pub fn gone() {}\n" } else { "" };
+        std::fs::write(src.join("lib.rs"), format!("pub fn kept() {{}}\n{gone}")).unwrap();
     };
-    for (id, kind) in [
-        ("crate:demo", NodeKind::Crate),
-        ("fn:demo::run", NodeKind::Function),
-        ("task:tagged", NodeKind::Task),
-        ("decision:tagged", NodeKind::Decision),
-    ] {
-        engine.upsert_node(&node(id, kind)).unwrap();
-    }
-    for (s, t) in [
-        ("crate:demo", "fn:demo::run"),
-        ("task:tagged", "crate:demo"),
-        ("decision:tagged", "task:tagged"),
-    ] {
-        let edge = Edge {
-            source_id: s.into(),
-            target_id: t.into(),
-            relation: EdgeRelation::Contains,
-            properties: serde_json::json!({}),
-            worktree: "develop".into(),
-        };
-        if s == "crate:demo" {
-            // What the code scanner writes.
-            engine.upsert_scan_edge(&edge).unwrap();
-        } else {
-            // Links an agent wrote.
-            engine.upsert_edge(&edge).unwrap();
-        }
-    }
-    // An agent's link between two code nodes is authored too.
+    write_lib(true);
+    let config = ScanConfig {
+        rust_roots: vec!["crates".to_string()],
+        doc_roots: vec!["docs".to_string()],
+        git_repo: ".".to_string(),
+        worktree: "develop".to_string(),
+    };
+    let mut engine = GraphEngine::open(":memory:").unwrap();
+    full_scan(root.path(), &config, &mut engine).unwrap();
+
+    let fn_id = |name: &str| {
+        engine
+            .query_nodes(Some(NodeKind::Function), None)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.name == name)
+            .unwrap_or_else(|| panic!("no function node named {name}"))
+            .id
+    };
+    let gone = fn_id("gone");
+    let kept = fn_id("kept");
+    let created = engine.get_node(&kept).unwrap().unwrap().created_at;
+    let scan_edges_to_gone: Vec<Edge> = engine
+        .get_edges_to(&gone)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.properties["origin"] == "scan")
+        .collect();
+    assert!(
+        !scan_edges_to_gone.is_empty(),
+        "the scanner links the function"
+    );
+
+    // An agent annotates a code node and links two code nodes.
+    let mut node = engine.get_node(&kept).unwrap().unwrap();
+    node.properties
+        .as_object_mut()
+        .unwrap()
+        .insert("owner".into(), serde_json::json!("agent:theo"));
+    engine.upsert_node(&node).unwrap();
     engine
         .upsert_edge(&Edge {
-            source_id: "fn:demo::run".into(),
-            target_id: "crate:demo".into(),
+            source_id: kept.clone(),
+            target_id: gone.clone(),
             relation: EdgeRelation::DependsOn,
             properties: serde_json::json!({"note": "agent wrote this"}),
             worktree: "develop".into(),
         })
         .unwrap();
 
-    engine.clear_worktree("develop").unwrap();
+    write_lib(false);
+    let result = full_scan(root.path(), &config, &mut engine).unwrap();
+    assert_eq!(result.code_nodes_marked_missing, 1);
+    assert!(result.scan_edges_marked_missing >= 1);
+    assert!(result
+        .untagged_edges
+        .iter()
+        .any(|e| e.starts_with(&kept) && e.ends_with(&gone)));
 
-    assert!(engine.get_node("crate:demo").unwrap().is_none());
-    assert!(engine.get_node("fn:demo::run").unwrap().is_none());
-    assert!(engine.get_node("task:tagged").unwrap().is_some());
-    assert!(engine.get_node("decision:tagged").unwrap().is_some());
-    assert!(
-        engine.get_edges_from("crate:demo").unwrap().is_empty(),
-        "the scanner's own edge is cleared"
-    );
-    assert_eq!(engine.get_edges_from("task:tagged").unwrap().len(), 1);
-    assert_eq!(engine.get_edges_from("decision:tagged").unwrap().len(), 1);
-    let authored = engine.get_edges_from("fn:demo::run").unwrap();
-    assert_eq!(
-        authored.len(),
-        1,
-        "an authored link between two code nodes survives the rebuild"
-    );
-    assert_eq!(authored[0].properties["note"], "agent wrote this");
+    let gone_node = engine
+        .get_node(&gone)
+        .unwrap()
+        .expect("a scan never deletes a code node");
+    assert_eq!(gone_node.properties["source_missing"], true);
+    for edge in engine
+        .get_edges_to(&gone)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.properties["origin"] == "scan")
+    {
+        assert_eq!(edge.properties["source_missing"], true);
+    }
+    let kept_node = engine.get_node(&kept).unwrap().unwrap();
+    assert_eq!(kept_node.properties["owner"], "agent:theo");
+    assert_eq!(kept_node.created_at, created);
+    assert!(kept_node.properties.get("source_missing").is_none());
+    let authored = engine.get_edges_from(&kept).unwrap();
+    assert!(authored
+        .iter()
+        .any(|e| e.target_id == gone && e.properties["note"] == "agent wrote this"));
+
+    write_lib(true);
+    full_scan(root.path(), &config, &mut engine).unwrap();
+    let back = engine.get_node(&gone).unwrap().unwrap();
+    assert!(back.properties.get("source_missing").is_none());
+    for edge in engine
+        .get_edges_to(&gone)
+        .unwrap()
+        .into_iter()
+        .filter(|e| e.properties["origin"] == "scan")
+    {
+        assert!(edge.properties.get("source_missing").is_none());
+    }
 }
 
 // ── Stable task ids, legacy ids, authored links (Priti's review of PR 718) ──
@@ -1043,7 +1088,7 @@ fn test_scan_never_erases_or_claims_authored_links() {
             ..scanner_edge
         })
         .unwrap();
-    // An agent link between two rebuilt reference docs.
+    // An agent link between two reference docs.
     engine
         .upsert_edge(&Edge {
             source_id: "doc:reference-note".into(),
@@ -1073,6 +1118,6 @@ fn test_scan_never_erases_or_claims_authored_links() {
             .unwrap()
             .iter()
             .any(|e| e.target_id == "doc:other-note"),
-        "authored link between two reference docs survives their rebuild"
+        "authored link between two reference docs survives a rescan"
     );
 }

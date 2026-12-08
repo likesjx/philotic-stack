@@ -11,9 +11,8 @@ use crate::schema::*;
 pub fn scan_git(repo_root: &Path, engine: &GraphEngine) -> Result<()> {
     let now = Utc::now();
 
-    // Clear stale branch/worktree nodes before rescan so pruned checkouts
-    // don't linger as ghost nodes.
-    engine.clear_git_topology_nodes()?;
+    // Nothing is cleared: a branch or worktree that is gone is flagged
+    // source_missing by the full scan instead of deleted.
 
     // 1. Recent commits
     scan_commits(repo_root, engine, &now)?;
@@ -53,7 +52,7 @@ fn scan_commits(repo_root: &Path, engine: &GraphEngine, now: &chrono::DateTime<U
         let short_sha = &sha[..sha.len().min(12)];
         let node_id = format!("commit:{}", short_sha);
 
-        engine.upsert_node(&Node {
+        engine.upsert_scanned_node(&Node {
             id: node_id,
             kind: NodeKind::Commit,
             name: message,
@@ -162,7 +161,7 @@ fn scan_branches(
             }
         }
 
-        engine.upsert_node(&Node {
+        engine.upsert_scanned_node(&Node {
             id: node_id,
             kind: NodeKind::Branch,
             name: branch_name.to_string(),
@@ -272,7 +271,7 @@ fn scan_worktrees(
         let ahead = commit_count_ahead(repo_root, &branch);
         let phase = infer_workstream_phase(proposal_status, ahead);
 
-        engine.upsert_node(&Node {
+        engine.upsert_scanned_node(&Node {
             id: wt_id.clone(),
             kind: NodeKind::Worktree,
             name: branch.clone(),
@@ -364,7 +363,7 @@ fn upsert_worktree(
         (None, "active".to_string())
     };
 
-    engine.upsert_node(&Node {
+    engine.upsert_scanned_node(&Node {
         id: wt_id.clone(),
         kind: NodeKind::Worktree,
         name: name.to_string(),
