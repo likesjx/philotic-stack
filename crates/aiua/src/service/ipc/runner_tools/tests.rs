@@ -77,7 +77,10 @@ impl Fixture {
                 {"action_pattern":"ig.task.read","target":{"kind":"runner_tool","runner_id":"ig-fixture","tool_name":"ig.task.read","version":1},"approved_by_turn":"synthetic-fixture","approved_at":now,"expires_at":now+60}]
         }).to_string()).unwrap();
         let (tx, _rx) = super::super::test_dispatcher_channel();
-        let server = IpcServer::new(socket.clone(), "fixture-node", tx, graph.clone());
+        let server = IpcServer::new(socket.clone(), "fixture-node", tx, graph.clone())
+            .with_oauth_gate(Some(Arc::new(super::super::oauth_gate::OAuthGate::new(
+                Arc::new(FakeIssuer),
+            ))));
         let inboxes = server.inboxes();
         let leases = server.mcp_membrane_leases.clone();
         let server = tokio::spawn(async move {
@@ -190,7 +193,7 @@ async fn descriptor_response(
             endpoint_id: endpoint.into(),
             tool_name: tool.into(),
             caller_id: "fixture-caller".into(),
-            principal: None,
+            oauth_token: None,
         })
         .await
         .expect("fixture descriptor IPC request failed")
@@ -217,7 +220,7 @@ fn invocation(caller: &str, arguments: serde_json::Value) -> IpcRequest {
         caller_id: caller.into(),
         session_id: "session-1".into(),
         turn_id: "turn-1".into(),
-        principal: None,
+        oauth_token: None,
     }
 }
 
@@ -254,7 +257,7 @@ async fn native_runner_tools_real_uds_registration_scope_replacement_and_return(
                     endpoint_id: "fixture".into(),
                     tool_name: "node-recall".into(),
                     caller_id: caller.into(),
-                    principal: None,
+                    oauth_token: None,
                 })
                 .await
                 .unwrap(),
@@ -265,7 +268,7 @@ async fn native_runner_tools_real_uds_registration_scope_replacement_and_return(
         endpoint_id: "fixture".into(),
         tool_name: "node-recall".into(),
         caller_id: "fixture-caller".into(),
-        principal: None,
+        oauth_token: None,
     })
     .unwrap();
     old_wire["payload"]
@@ -568,18 +571,49 @@ fn oauth_binding() -> serde_json::Value {
         "allowed_clients":["claude"],"allowed_subjects":["synthetic-owner"]})
 }
 
-fn oauth_principal() -> McpOAuthPrincipal {
-    let now = unix_ts();
+/// A synthetic issuer: each token names the one way its introspection
+/// differs from a good Claude token for the IntelliGraph resource.
+struct FakeIssuer;
+#[async_trait::async_trait]
+impl super::super::oauth_gate::OAuthIntrospector for FakeIssuer {
+    fn issuer(&self) -> &str {
+        "https://issuer.example"
+    }
+    async fn inspect(&self, token: &str) -> anyhow::Result<native_memory::oauth::Introspection> {
+        let now = unix_ts();
+        let mut reply = serde_json::json!({"active":true,"iss":"https://issuer.example",
+            "sub":"synthetic-owner","client_id":"claude",
+            "aud":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+            "iat":now-10,"exp":now+300,"grant_version":"0:1"});
+        match token {
+            "good" => {}
+            "memory-audience" => reply["aud"] = "https://mcp.example/memory/mcp".into(),
+            "wrong-scope" => reply["scope"] = "native-memory:recall".into(),
+            "other-client" => reply["client_id"] = "chatgpt".into(),
+            "other-subject" => reply["sub"] = "someone-else".into(),
+            "inactive" => reply["active"] = false.into(),
+            "expired" => reply["exp"] = (now - 1).into(),
+            _ => anyhow::bail!("issuer denied"),
+        }
+        Ok(serde_json::from_value(reply)?)
+    }
+}
+
+fn good_principal() -> McpOAuthPrincipal {
     McpOAuthPrincipal {
         iss: "https://issuer.example".into(),
         sub: "synthetic-owner".into(),
         client_id: "claude".into(),
         aud: "https://mcp.example/intelligraph/mcp".into(),
         scope: vec!["intelligraph:task.read".into()],
-        iat: now - 10,
-        exp: now + 300,
-        grant_version: Some("0:1".into()),
+        iat: 0,
+        exp: 0,
+        grant_version: None,
     }
+}
+
+fn bearer(token: &str) -> Option<philotic_client::OAuthBearer> {
+    Some(philotic_client::OAuthBearer::new(token))
 }
 
 fn ig_advertisement() -> RunnerToolAdvertisement {
@@ -609,18 +643,14 @@ async fn ig_runner(fixture: &Fixture) -> PhiloticClient {
         .await
 }
 
-async fn ig_descriptor(
-    client: &mut PhiloticClient,
-    caller: &str,
-    principal: Option<McpOAuthPrincipal>,
-) -> bool {
+async fn ig_descriptor(client: &mut PhiloticClient, caller: &str, token: Option<&str>) -> bool {
     matches!(
         client
             .send_request(IpcRequest::GetRunnerTool {
                 endpoint_id: "fixture".into(),
                 tool_name: "ig.task.read".into(),
                 caller_id: caller.into(),
-                principal,
+                oauth_token: token.and_then(bearer),
             })
             .await
             .unwrap(),
@@ -628,7 +658,7 @@ async fn ig_descriptor(
     )
 }
 
-fn ig_invocation(caller: &str, principal: Option<McpOAuthPrincipal>) -> IpcRequest {
+fn ig_invocation(caller: &str, token: Option<&str>) -> IpcRequest {
     IpcRequest::InvokeRunnerTool {
         endpoint_id: "fixture".into(),
         tool_name: "ig.task.read".into(),
@@ -637,7 +667,7 @@ fn ig_invocation(caller: &str, principal: Option<McpOAuthPrincipal>) -> IpcReque
         caller_id: caller.into(),
         session_id: "session-ig".into(),
         turn_id: "turn-ig".into(),
-        principal,
+        oauth_token: token.and_then(bearer),
     }
 }
 
@@ -669,62 +699,44 @@ async fn native_runner_enrollment_is_per_role_prefix() {
 }
 
 #[tokio::test]
-async fn oauth_resource_reaches_ig_runner_only_with_exact_principal() {
+async fn oauth_resource_reaches_ig_runner_only_with_an_issuer_vouched_token() {
     let fixture = Fixture::new().await;
     let mut ig = ig_runner(&fixture).await;
     assert!(advertise(&mut ig, ig_advertisement()).await);
     let mut membrane = fixture.membrane().await;
 
-    assert!(ig_descriptor(&mut membrane, "", Some(oauth_principal())).await);
-    assert!(
-        !ig_descriptor(&mut membrane, "", None).await,
-        "no principal"
-    );
+    assert!(ig_descriptor(&mut membrane, "", Some("good")).await);
+    assert!(!ig_descriptor(&mut membrane, "", None).await, "no bearer");
     assert!(
         !ig_descriptor(&mut membrane, "fixture-caller", None).await,
         "bearer caller id is not an oauth caller"
     );
-    let mut bad = oauth_principal();
-    bad.aud = "https://mcp.example/memory/mcp".into();
+    for refused in [
+        "memory-audience",
+        "wrong-scope",
+        "other-client",
+        "other-subject",
+        "inactive",
+        "expired",
+        "unknown-to-issuer",
+    ] {
+        assert!(
+            !ig_descriptor(&mut membrane, "", Some(refused)).await,
+            "{refused}"
+        );
+    }
     assert!(
-        !ig_descriptor(&mut membrane, "", Some(bad)).await,
-        "sibling audience"
-    );
-    let mut bad = oauth_principal();
-    bad.scope = vec!["native-memory:recall".into()];
-    assert!(
-        !ig_descriptor(&mut membrane, "", Some(bad)).await,
-        "wrong scope"
-    );
-    let mut bad = oauth_principal();
-    bad.client_id = "chatgpt".into();
-    assert!(
-        !ig_descriptor(&mut membrane, "", Some(bad)).await,
-        "client not allowed"
-    );
-    let mut bad = oauth_principal();
-    bad.exp = unix_ts() - 1;
-    assert!(
-        !ig_descriptor(&mut membrane, "", Some(bad)).await,
-        "expired"
-    );
-    assert!(
-        !ig_descriptor(
-            &mut membrane,
-            "oauth-chosen-by-caller",
-            Some(oauth_principal())
-        )
-        .await,
+        !ig_descriptor(&mut membrane, "oauth-chosen-by-caller", Some("good")).await,
         "caller cannot choose its own id"
     );
-    // A principal never widens a bearer tool.
+    // A bearer never widens a bearer-grant tool.
     assert!(matches!(
         membrane
             .send_request(IpcRequest::GetRunnerTool {
                 endpoint_id: "fixture".into(),
                 tool_name: "node-recall".into(),
                 caller_id: "fixture-caller".into(),
-                principal: Some(oauth_principal()),
+                oauth_token: bearer("good"),
             })
             .await
             .unwrap(),
@@ -733,12 +745,9 @@ async fn oauth_resource_reaches_ig_runner_only_with_exact_principal() {
 
     for denied in [
         ig_invocation("", None),
-        ig_invocation("wrong", Some(oauth_principal())),
-        {
-            let mut late = oauth_principal();
-            late.exp = unix_ts() - 1;
-            ig_invocation("", Some(late))
-        },
+        ig_invocation("wrong", Some("good")),
+        ig_invocation("", Some("expired")),
+        ig_invocation("", Some("memory-audience")),
     ] {
         assert!(matches!(
             membrane.send_request(denied).await.unwrap(),
@@ -748,7 +757,7 @@ async fn oauth_resource_reaches_ig_runner_only_with_exact_principal() {
 
     assert!(matches!(
         membrane
-            .send_request(ig_invocation("", Some(oauth_principal())))
+            .send_request(ig_invocation("", Some("good")))
             .await
             .unwrap(),
         IpcResponse::Standard { ok: true, .. }
@@ -757,7 +766,7 @@ async fn oauth_resource_reaches_ig_runner_only_with_exact_principal() {
         panic!("ig runner task")
     };
     let task: serde_json::Value = serde_json::from_str(&task_json).unwrap();
-    let expected = ansible_mesh_core::mcp_route::mcp_oauth_caller_id(&oauth_principal());
+    let expected = ansible_mesh_core::mcp_route::mcp_oauth_caller_id(&good_principal());
     assert_eq!(task["identity"]["agent_id"], format!("mcp:{expected}"));
     assert_eq!(task["tool_name"], "ig.task.read");
     assert_eq!(task["trust"]["scheme"], "oauth_resource");
@@ -769,6 +778,10 @@ async fn oauth_resource_reaches_ig_runner_only_with_exact_principal() {
     assert!(
         !task_json.contains("synthetic-owner"),
         "subject never reaches the runner in clear"
+    );
+    assert!(
+        !task_json.contains("good"),
+        "bearer never reaches the runner"
     );
     assert_eq!(task["reply_guest_id"], "mcp-membrane-fixture");
 }

@@ -698,6 +698,10 @@ struct Args {
     /// Private opt-in native OAuth coordinator config; uses hotel-owned guests.
     #[arg(long)]
     native_authority_config: Option<PathBuf>,
+    /// Private opt-in introspection client for `oauth_resource` endpoint
+    /// tools (`{"issuer","client_id","secret_file","ca_file"?}`, mode 0600).
+    #[arg(long, env = "PHILOTIC_OAUTH_INTROSPECTION_CONFIG")]
+    oauth_introspection_config: Option<PathBuf>,
     #[command(subcommand)]
     command: Option<Command>,
 
@@ -8261,6 +8265,10 @@ async fn hotel_main() -> Result<()> {
         crate::service::guest_manager::LocalProcessMaterializer::new(db_path.to_string_lossy())
             .with_hotel_socket(&hotel.ipc_socket_path)
             .with_stderr_sink(stderr_tx);
+    let oauth_gate = match &args.oauth_introspection_config {
+        Some(path) => Some(crate::service::ipc::oauth_gate::load(path)?),
+        None => None,
+    };
     let native_authority = if let Some(path) = &args.native_authority_config {
         let native =
             crate::service::native_authority::runtime::Runtime::load(path, &caps.node_id).await?;
@@ -8399,6 +8407,7 @@ async fn hotel_main() -> Result<()> {
     .with_training_storage(training_storage.clone())
     .with_materialization_requester(guest_manager.clone())
     .with_native_authority(native_authority)
+    .with_oauth_gate(oauth_gate)
     .with_webrtc_signal_tx(webrtc_signal_tx.clone())
     .with_registry(registry.clone())
     .with_operator_surface_channel(operator_surface_tx)

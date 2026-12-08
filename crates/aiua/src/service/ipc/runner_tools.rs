@@ -20,6 +20,26 @@ pub(super) fn native_runner_prefix(role: &str) -> Option<&'static str> {
         .map(|(_, prefix)| *prefix)
 }
 
+/// Turn a forwarded bearer into a hotel-attested principal. No bearer means a
+/// bearer-grant call (no principal). A bearer with no configured gate, or one
+/// the issuer does not vouch for, fails the call before any lookup.
+pub(super) async fn introspect_caller(
+    gate: Option<&super::oauth_gate::OAuthGate>,
+    token: Option<&philotic_client::OAuthBearer>,
+) -> anyhow::Result<Option<McpOAuthPrincipal>> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let gate = gate.ok_or_else(|| anyhow::anyhow!("OAuth introspection is not configured"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    gate.principal(token.expose(), now)
+        .await
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("OAuth caller not admitted"))
+}
+
 /// Who the hotel admitted for one native runner call. `caller_id` is the
 /// grant's token id for bearer callers and is derived by the hotel for OAuth
 /// callers. `trust` is the hotel-built context the runner receives.

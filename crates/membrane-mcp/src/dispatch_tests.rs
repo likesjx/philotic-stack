@@ -1235,3 +1235,217 @@ async fn native_admission_unavailable_logs_safe_correlated_event() {
     assert_eq!(id, dispatch_id);
     assert!(!logs.contains(sentinel));
 }
+
+// ── oauth_resource tools (IntelliGraph) ──────────────────────────────────────
+
+fn ig_binding() -> McpAuthScheme {
+    serde_json::from_value(
+        json!({"scheme":"oauth_resource","issuer":"https://issuer.example",
+        "resource":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+        "allowed_clients":["claude"],"allowed_subjects":["synthetic-owner"]}),
+    )
+    .unwrap()
+}
+
+fn ig_tool() -> McpToolSpec {
+    McpToolSpec {
+        name: "ig.task.read".into(),
+        description: "static text the hotel replaces".into(),
+        input_schema: json!({"type":"object"}),
+        inbound_transform: McpInboundTransform::FieldMap {
+            action: "ig.task.read".into(),
+            target: McpRouteTarget::RunnerTool {
+                runner_id: "ig-fixture".into(),
+                tool_name: "ig.task.read".into(),
+                version: 1,
+            },
+            mappings: vec![],
+        },
+        outbound_transform: McpOutboundTransform::PassThrough,
+        auth: Some(ig_binding()),
+        handler: None,
+    }
+}
+
+/// A stand-in hotel: it vouches only for the bearer "good", and records every
+/// descriptor request so the test can see what the membrane forwarded.
+fn spawn_stub_hotel(
+    dir: &std::path::Path,
+) -> (String, Arc<Mutex<Vec<philotic_client::IpcRequest>>>) {
+    use philotic_client::{IpcRequest, IpcResponse};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = dir.join("hotel.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let log = log.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok(size) = stream.read_u32().await else {
+                        return;
+                    };
+                    let mut payload = vec![0; size as usize];
+                    stream.read_exact(&mut payload).await.unwrap();
+                    let request: IpcRequest = serde_json::from_slice(&payload).unwrap();
+                    let reply = match &request {
+                        IpcRequest::GetRunnerTool { oauth_token, .. } => {
+                            if oauth_token.as_ref().map(|t| t.expose()) == Some("good") {
+                                IpcResponse::success(
+                                    "runner_tool",
+                                    Some(json!({"name":"ig.task.read","version":1,
+                                        "description":"exact task read","read_only":true,
+                                        "input_schema":{"type":"object"}})),
+                                )
+                            } else {
+                                IpcResponse::error("runner_tool", "RUNNER_TOOL_UNAVAILABLE", "no")
+                            }
+                        }
+                        _ => IpcResponse::success("reg", None),
+                    };
+                    log.lock().await.push(request);
+                    let bytes = serde_json::to_vec(&reply).unwrap();
+                    stream.write_u32(bytes.len() as u32).await.unwrap();
+                    stream.write_all(&bytes).await.unwrap();
+                }
+            });
+        }
+    });
+    (socket.to_string_lossy().into_owned(), seen)
+}
+
+fn ig_harness(socket: String) -> Harness {
+    let mut h = harness(false, ExposureTier::Local, HashMap::new());
+    Arc::get_mut(&mut h.state).unwrap().runner_tool_socket = Some(socket);
+    h
+}
+
+#[test]
+fn oauth_metadata_url_follows_rfc_9728() {
+    assert_eq!(
+        server::oauth_metadata_url("https://mcp.example/intelligraph/mcp").as_deref(),
+        Some("https://mcp.example/.well-known/oauth-protected-resource/intelligraph/mcp")
+    );
+    assert_eq!(server::oauth_metadata_url("http://mcp.example/x"), None);
+}
+
+#[tokio::test]
+async fn oauth_resource_call_without_an_admitted_bearer_gets_a_401_challenge() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, seen) = spawn_stub_hotel(dir.path());
+    let h = ig_harness(socket);
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    let call_ig = || {
+        rpc(
+            "tools/call",
+            json!({"name":"ig.task.read","arguments":{"task_ref":"task:x","expected_revision":1}}),
+        )
+    };
+    for auth in [None, Some("Bearer not-vouched")] {
+        let resp = dispatch_rpc(&h.state, call_ig(), auth, false).await;
+        assert_eq!(resp.status().as_u16(), 401, "{auth:?}");
+        let challenge = resp.headers()["www-authenticate"].to_str().unwrap();
+        assert!(
+            challenge.contains(
+                "https://mcp.example/.well-known/oauth-protected-resource/intelligraph/mcp"
+            ),
+            "{challenge}"
+        );
+    }
+    // The bearer went to the hotel, which refused it; the membrane asserted
+    // no caller of its own.
+    let seen = seen.lock().await;
+    assert!(seen.iter().any(|r| matches!(r,
+        philotic_client::IpcRequest::GetRunnerTool { caller_id, oauth_token: Some(t), .. }
+            if caller_id.is_empty() && t.expose() == "not-vouched")));
+}
+
+#[tokio::test]
+async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, _) = spawn_stub_hotel(dir.path());
+    let mut h = ig_harness(socket);
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    h.spawn_stub(|env| {
+        assert_eq!(env.raw_transport["oauth_token"], "good");
+        assert_eq!(env.raw_transport["target_kind"], "runner_tool");
+        assert_eq!(
+            env.sender.id.as_deref(),
+            Some(""),
+            "hotel derives the caller"
+        );
+        assert!(env.session_id.starts_with("mcp-oauth-"));
+        assert!(
+            !env.content.contains("good"),
+            "bearer stays out of the task body"
+        );
+        DispatchOutcome::Ok(json!({"id":"task:x","revision":1,"status":"open"}).to_string())
+    });
+    let (status, body) = call(
+        &h.state,
+        rpc(
+            "tools/call",
+            json!({"name":"ig.task.read","arguments":{"task_ref":"task:x","expected_revision":1}}),
+        ),
+        Some("Bearer good"),
+        false,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["result"]["isError"].is_null(), "{body}");
+}
+
+#[tokio::test]
+async fn oauth_resource_tools_list_only_what_the_hotel_admits() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, _) = spawn_stub_hotel(dir.path());
+    let h = ig_harness(socket);
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    let (_, listed) = call(
+        &h.state,
+        rpc("tools/list", json!({})),
+        Some("Bearer good"),
+        false,
+    )
+    .await;
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1, "{listed}");
+    assert_eq!(tools[0]["description"], "exact task read");
+    assert_eq!(
+        tools[0]["securitySchemes"],
+        json!([{"type":"oauth2","scopes":["intelligraph:task.read"]}])
+    );
+    for auth in [None, Some("Bearer not-vouched")] {
+        let (_, listed) = call(&h.state, rpc("tools/list", json!({})), auth, false).await;
+        assert_eq!(listed["result"]["tools"], json!([]), "{auth:?}");
+    }
+}
+
+#[tokio::test]
+async fn oauth_resource_metadata_is_published_per_resource_path() {
+    use axum::extract::{Path, State};
+    let h = harness(false, ExposureTier::Local, HashMap::new());
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    let resp =
+        server::resource_metadata_for_path(State(h.state.clone()), Path("intelligraph/mcp".into()))
+            .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let doc: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        doc,
+        json!({"resource":"https://mcp.example/intelligraph/mcp",
+            "authorization_servers":["https://issuer.example"],
+            "scopes_supported":["intelligraph:task.read"],
+            "bearer_methods_supported":["header"]})
+    );
+    let other =
+        server::resource_metadata_for_path(State(h.state.clone()), Path("memory/mcp".into())).await;
+    assert_eq!(other.status().as_u16(), 404, "no native config, no binding");
+}

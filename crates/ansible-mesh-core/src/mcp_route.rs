@@ -391,7 +391,8 @@ mod tests {
     #[test]
     fn oauth_admit_rejects_every_mismatch() {
         let binding = oauth_binding();
-        let cases: Vec<Box<dyn Fn(&mut McpOAuthPrincipal)>> = vec![
+        type PrincipalEdit = Box<dyn Fn(&mut McpOAuthPrincipal)>;
+        let cases: Vec<PrincipalEdit> = vec![
             Box::new(|p| p.iss = "https://evil.example".into()),
             Box::new(|p| p.aud = "https://mcp.example/memory/mcp".into()),
             Box::new(|p| p.aud = "https://mcp.example/intelligraph/mcp/".into()),
@@ -419,7 +420,8 @@ mod tests {
 
     #[test]
     fn oauth_binding_validation_fails_closed() {
-        let edits: Vec<Box<dyn Fn(&mut McpOAuthResource)>> = vec![
+        type ResourceEdit = Box<dyn Fn(&mut McpOAuthResource)>;
+        let edits: Vec<ResourceEdit> = vec![
             Box::new(|b| b.issuer = "http://issuer.example".into()),
             Box::new(|b| b.issuer = "https://issuer.example/".into()),
             Box::new(|b| b.issuer = "https://issuer.example/path".into()),

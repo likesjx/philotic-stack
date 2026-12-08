@@ -569,6 +569,9 @@ pub struct IpcServer {
     // Shared with the native runtime; not used by any handler yet.
     #[allow(dead_code)]
     native_authority: Option<Arc<crate::service::native_authority::NativeAuthority>>,
+    /// Introspects bearers for `oauth_resource` endpoint tools; absent means
+    /// every OAuth-bound runner tool fails closed.
+    oauth_gate: Option<Arc<oauth_gate::OAuthGate>>,
     protected_disposable: Option<Arc<protected_disposable::ProtectedDisposable>>,
     protected_authority: Option<Arc<ansible_mesh_core::privacy_rpc::LocalAuthorityRpc>>,
     socket_path: String,
@@ -2062,6 +2065,7 @@ impl IpcServer {
         let (network_broadcast, _) = tokio::sync::broadcast::channel(16);
         Self {
             native_authority: None,
+            oauth_gate: None,
             protected_disposable: None,
             protected_authority: None,
             socket_path: socket_path.into(),
@@ -2171,6 +2175,12 @@ impl IpcServer {
 
     pub fn with_memory_config(mut self, config: Option<Arc<memory_core::MuninnConfig>>) -> Self {
         self.muninn_config = config;
+        self
+    }
+
+    /// Hotel-held introspection client for `oauth_resource` endpoint tools.
+    pub fn with_oauth_gate(mut self, gate: Option<Arc<oauth_gate::OAuthGate>>) -> Self {
+        self.oauth_gate = gate;
         self
     }
 
@@ -2320,6 +2330,7 @@ impl IpcServer {
                     let resource_registry = self.resource_registry.clone();
                     let protected_authority = self.protected_authority.clone();
                     let protected_disposable = self.protected_disposable.clone();
+                    let oauth_gate = self.oauth_gate.clone();
                     tokio::spawn(async move {
                         if let Err(e) = Self::handle_client(
                             stream,
@@ -2356,6 +2367,7 @@ impl IpcServer {
                             resource_registry,
                             protected_authority,
                             protected_disposable,
+                            oauth_gate,
                         )
                         .await
                         {
@@ -2412,6 +2424,7 @@ impl IpcServer {
         resource_registry: Arc<Mutex<crate::service::resource_registry::ResourceRegistry>>,
         protected_authority: Option<Arc<ansible_mesh_core::privacy_rpc::LocalAuthorityRpc>>,
         protected_disposable: Option<Arc<protected_disposable::ProtectedDisposable>>,
+        oauth_gate: Option<Arc<oauth_gate::OAuthGate>>,
     ) -> anyhow::Result<()> {
         if let Some(adapter) = protected_disposable {
             return adapter.serve(stream, graph).await;
@@ -2832,6 +2845,7 @@ impl IpcServer {
                             &mut follow_up_responses,
                             operator_surface_tx.as_ref(),
                             &resource_registry,
+                            oauth_gate.as_deref(),
                         )
                         .await;
                         // New guest registered — broadcast updated roster to peers.
@@ -3965,6 +3979,7 @@ impl IpcServer {
         follow_up_responses: &mut Vec<IpcResponse>,
         operator_surface_tx: Option<&mpsc::Sender<String>>,
         resource_registry: &Arc<Mutex<crate::service::resource_registry::ResourceRegistry>>,
+        oauth_gate: Option<&oauth_gate::OAuthGate>,
     ) -> IpcResponse {
         match req {
             IpcRequest::AdvertiseRunnerTools { advertisement } => {
@@ -3982,9 +3997,20 @@ impl IpcServer {
                 endpoint_id,
                 tool_name,
                 caller_id,
-                principal,
+                oauth_token,
             } => {
                 let started = std::time::Instant::now();
+                let principal =
+                    match runner_tools::introspect_caller(oauth_gate, oauth_token.as_ref()).await {
+                        Ok(principal) => principal,
+                        Err(error) => {
+                            return IpcResponse::error(
+                                "runner_tool",
+                                "RUNNER_TOOL_UNAVAILABLE",
+                                error.to_string(),
+                            );
+                        }
+                    };
                 let resolved = Self::resolve_runner_tool(
                     graph,
                     inboxes,
@@ -4035,8 +4061,19 @@ impl IpcServer {
                 caller_id,
                 session_id,
                 turn_id,
-                principal,
+                oauth_token,
             } => {
+                let principal =
+                    match runner_tools::introspect_caller(oauth_gate, oauth_token.as_ref()).await {
+                        Ok(principal) => principal,
+                        Err(error) => {
+                            return IpcResponse::error(
+                                "runner_tool",
+                                "RUNNER_TOOL_DENIED",
+                                error.to_string(),
+                            );
+                        }
+                    };
                 Self::invoke_runner_tool(
                     graph,
                     inboxes,
@@ -10851,6 +10888,7 @@ fn posture_str(posture: ansible_mesh_core::autonomy::AutonomyPosture) -> &'stati
     }
 }
 
+pub(crate) mod oauth_gate;
 mod runner_tools;
 mod tool_assembly;
 #[allow(unused_imports)]
