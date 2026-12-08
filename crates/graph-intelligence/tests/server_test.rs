@@ -1,9 +1,9 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use graph_intelligence::server::api;
 use graph_intelligence::server::ws::ChangeEvent;
 use graph_intelligence::server::AppState;
+use graph_intelligence::server::{api, mcp};
 use graph_intelligence::{full_scan, GraphEngine, ScanConfig};
 use tokio::sync::{broadcast, Mutex};
 
@@ -1096,4 +1096,78 @@ async fn test_api_update_node_revision_fence() {
         .await
         .unwrap();
     assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn test_mcp_update_node_revision_fence_error_codes() {
+    let state = test_state();
+    let app = api::router(state.clone()).merge(mcp::router(state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("Failed to bind");
+    let port = listener.local_addr().expect("Failed to get addr").port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let client = reqwest::Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+
+    let resp = client
+        .post(format!("{}/api/session/start", base))
+        .json(&serde_json::json!({"session_id": "mcp-fence-001", "agent": "test-agent", "seam_id": "seam:mcp-fence-seam"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let call = |fence: &str| {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "graph_update_node", "arguments": {
+                "id": "mcp-fence-001",
+                "properties": {"claimed_by": "runner-x"},
+                "reason": "fence test",
+                "expected_updated_at": fence,
+            }},
+        })
+    };
+    let code = |v: &serde_json::Value| v["error"]["code"].as_i64();
+
+    // A stale fence is a revision conflict, not an internal error.
+    let v: serde_json::Value = client
+        .post(format!("{}/mcp", base))
+        .json(&call("2000-01-01T00:00:00Z"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(code(&v), Some(-32009), "{v}");
+
+    // A malformed fence is invalid params.
+    let v: serde_json::Value = client
+        .post(format!("{}/mcp", base))
+        .json(&call("yesterday"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(code(&v), Some(-32602), "{v}");
+
+    // Neither touched the node.
+    let v: serde_json::Value = client
+        .get(format!("{}/api/nodes/mcp-fence-001", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(v["properties"].get("claimed_by").is_none(), "{v}");
 }

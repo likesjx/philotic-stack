@@ -574,6 +574,25 @@ fn mcp_err(msg: &str) -> JsonRpcError {
     }
 }
 
+/// JSON-RPC "invalid params": the caller sent a malformed argument.
+fn mcp_invalid_params(msg: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: -32602,
+        message: msg.to_string(),
+    }
+}
+
+/// Server-defined code for a revision fence mismatch (the REST API answers
+/// 409 for the same case), so callers can tell a lost race from a server fault.
+const MCP_REVISION_CONFLICT: i32 = -32009;
+
+fn mcp_revision_conflict(msg: &str) -> JsonRpcError {
+    JsonRpcError {
+        code: MCP_REVISION_CONFLICT,
+        message: msg.to_string(),
+    }
+}
+
 async fn tool_graph_status(state: &AppState) -> Result<serde_json::Value, JsonRpcError> {
     let engine = state.engine.lock().await;
 
@@ -1284,10 +1303,12 @@ async fn tool_graph_update_node(
 
     if let Some(expected) = args.get("expected_updated_at").and_then(|v| v.as_str()) {
         let want = chrono::DateTime::parse_from_rfc3339(expected)
-            .map_err(|e| mcp_err(&format!("expected_updated_at is not RFC 3339: {}", e)))?
+            .map_err(|e| {
+                mcp_invalid_params(&format!("expected_updated_at is not RFC 3339: {}", e))
+            })?
             .with_timezone(&chrono::Utc);
         if want != node.updated_at {
-            return Err(mcp_err(&format!(
+            return Err(mcp_revision_conflict(&format!(
                 "revision conflict on '{}': expected updated_at {}, current {}",
                 id,
                 want.to_rfc3339(),
