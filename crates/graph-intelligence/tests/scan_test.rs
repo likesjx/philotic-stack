@@ -558,8 +558,9 @@ fn test_parsed_task_and_seam_rows_keep_agent_properties() {
     .unwrap();
     let engine = GraphEngine::open(":memory:").unwrap();
     scan(root.path(), &engine);
+    let task_id = task_id_named(&engine, "Ship the fix");
 
-    for id in ["task:task-md-1", "seam:ledger-seam"] {
+    for id in [task_id.as_str(), "seam:ledger-seam"] {
         let mut node = engine.get_node(id).unwrap().unwrap();
         node.properties
             .as_object_mut()
@@ -574,7 +575,7 @@ fn test_parsed_task_and_seam_rows_keep_agent_properties() {
     .unwrap();
     scan(root.path(), &engine);
 
-    let task = engine.get_node("task:task-md-1").unwrap().unwrap();
+    let task = engine.get_node(&task_id).unwrap().unwrap();
     assert_eq!(task.properties["owner"], "agent:felix");
     assert_eq!(
         task.properties["done"], true,
@@ -619,16 +620,31 @@ fn test_clear_worktree_prunes_code_but_keeps_ledger_nodes() {
         ("task:tagged", "crate:demo"),
         ("decision:tagged", "task:tagged"),
     ] {
-        engine
-            .upsert_edge(&Edge {
-                source_id: s.into(),
-                target_id: t.into(),
-                relation: EdgeRelation::Contains,
-                properties: serde_json::json!({}),
-                worktree: "develop".into(),
-            })
-            .unwrap();
+        let edge = Edge {
+            source_id: s.into(),
+            target_id: t.into(),
+            relation: EdgeRelation::Contains,
+            properties: serde_json::json!({}),
+            worktree: "develop".into(),
+        };
+        if s == "crate:demo" {
+            // What the code scanner writes.
+            engine.upsert_scan_edge(&edge).unwrap();
+        } else {
+            // Links an agent wrote.
+            engine.upsert_edge(&edge).unwrap();
+        }
     }
+    // An agent's link between two code nodes is authored too.
+    engine
+        .upsert_edge(&Edge {
+            source_id: "fn:demo::run".into(),
+            target_id: "crate:demo".into(),
+            relation: EdgeRelation::DependsOn,
+            properties: serde_json::json!({"note": "agent wrote this"}),
+            worktree: "develop".into(),
+        })
+        .unwrap();
 
     engine.clear_worktree("develop").unwrap();
 
@@ -636,7 +652,260 @@ fn test_clear_worktree_prunes_code_but_keeps_ledger_nodes() {
     assert!(engine.get_node("fn:demo::run").unwrap().is_none());
     assert!(engine.get_node("task:tagged").unwrap().is_some());
     assert!(engine.get_node("decision:tagged").unwrap().is_some());
-    assert!(engine.get_edges_from("crate:demo").unwrap().is_empty());
+    assert!(
+        engine.get_edges_from("crate:demo").unwrap().is_empty(),
+        "the scanner's own edge is cleared"
+    );
     assert_eq!(engine.get_edges_from("task:tagged").unwrap().len(), 1);
     assert_eq!(engine.get_edges_from("decision:tagged").unwrap().len(), 1);
+    let authored = engine.get_edges_from("fn:demo::run").unwrap();
+    assert_eq!(
+        authored.len(),
+        1,
+        "an authored link between two code nodes survives the rebuild"
+    );
+    assert_eq!(authored[0].properties["note"], "agent wrote this");
+}
+
+// ── Stable task ids, legacy ids, authored links (Priti's review of PR 718) ──
+
+fn task_id_named(engine: &GraphEngine, name: &str) -> String {
+    let matches: Vec<Node> = engine
+        .query_nodes(Some(NodeKind::Task), None)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.name == name && n.properties.get("source_missing").is_none())
+        .collect();
+    assert_eq!(matches.len(), 1, "expected one live task named {name:?}");
+    matches[0].id.clone()
+}
+
+fn write_task_md(root: &std::path::Path, body: &str) {
+    std::fs::create_dir_all(root.join("docs")).unwrap();
+    std::fs::write(root.join("docs/task.md"), body).unwrap();
+}
+
+/// Inserting, removing or reordering task.md rows never moves an id onto a
+/// different task, so an owner set on one task stays with that task.
+#[test]
+fn test_task_md_ids_stay_with_their_task_when_rows_move() {
+    let root = tempfile::tempdir().unwrap();
+    write_task_md(
+        root.path(),
+        "# Now\n- [ ] Ship the fix\n- [ ] Write the docs\n",
+    );
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    let docs_id = task_id_named(&engine, "Write the docs");
+    let mut node = engine.get_node(&docs_id).unwrap().unwrap();
+    node.properties
+        .as_object_mut()
+        .unwrap()
+        .insert("owner".into(), serde_json::json!("agent:theo"));
+    engine.upsert_node(&node).unwrap();
+
+    // A new row lands on top and the other two swap.
+    write_task_md(
+        root.path(),
+        "# Now\n- [ ] Urgent new thing\n- [x] Write the docs\n- [ ] Ship the fix\n",
+    );
+    scan(root.path(), &engine);
+
+    assert_eq!(task_id_named(&engine, "Write the docs"), docs_id);
+    let node = engine.get_node(&docs_id).unwrap().unwrap();
+    assert_eq!(node.properties["owner"], "agent:theo");
+    assert_eq!(node.properties["done"], true);
+    for other in ["Urgent new thing", "Ship the fix"] {
+        let id = task_id_named(&engine, other);
+        assert_ne!(id, docs_id);
+        let n = engine.get_node(&id).unwrap().unwrap();
+        assert!(
+            n.properties.get("owner").is_none(),
+            "{other} must not inherit another task's owner"
+        );
+    }
+
+    // Two rows with the same text get distinct ids.
+    write_task_md(root.path(), "# Now\n- [ ] Same text\n- [ ] Same text\n");
+    scan(root.path(), &engine);
+    let same: Vec<_> = engine
+        .query_nodes(Some(NodeKind::Task), None)
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.name == "Same text")
+        .collect();
+    assert_eq!(same.len(), 2);
+    assert_ne!(same[0].id, same[1].id);
+
+    // A removed row is kept and flagged, not deleted.
+    let removed = engine.get_node(&docs_id).unwrap().unwrap();
+    assert_eq!(removed.properties["source_missing"], true);
+    assert_eq!(removed.properties["owner"], "agent:theo");
+}
+
+/// Old positional ids (task:task-md-<n>) are linked to their successor when
+/// exactly one row matches, reported when not, and never reused or deleted.
+#[test]
+fn test_legacy_positional_task_ids_are_mapped_or_reported_never_reassigned() {
+    let root = tempfile::tempdir().unwrap();
+    write_task_md(
+        root.path(),
+        "# Now\n- [ ] Ship the fix\n- [ ] Brand new row\n",
+    );
+    let engine = GraphEngine::open(":memory:").unwrap();
+    let now = chrono::Utc::now();
+    let legacy = |id: &str, name: &str| Node {
+        id: id.into(),
+        kind: NodeKind::Task,
+        name: name.into(),
+        properties: serde_json::json!({"section": "Now", "done": false, "owner": "agent:felix"}),
+        file_path: Some("docs/task.md".into()),
+        worktree: String::new(),
+        created_at: now,
+        updated_at: now,
+        embedding: None,
+        embedding_model: None,
+        embedding_dims: None,
+        embedding_updated: None,
+        embedding_hash: None,
+    };
+    engine
+        .upsert_node(&legacy("task:task-md-1", "Ship the fix"))
+        .unwrap();
+    engine
+        .upsert_node(&legacy("task:task-md-2", "A row that was deleted"))
+        .unwrap();
+
+    let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+    assert_eq!(report.legacy_task_ids_mapped, 1);
+    assert_eq!(
+        report.legacy_task_ids_unresolved,
+        vec!["task:task-md-2".to_string()]
+    );
+
+    let ship = task_id_named(&engine, "Ship the fix");
+    assert_ne!(ship, "task:task-md-1", "the new id is not positional");
+    let old = engine.get_node("task:task-md-1").unwrap().unwrap();
+    assert_eq!(old.properties["superseded_by"], ship.as_str());
+    assert_eq!(
+        old.properties["owner"], "agent:felix",
+        "old node kept as it was"
+    );
+    assert_eq!(old.properties["source_missing"], true);
+    let successor = engine.get_node(&ship).unwrap().unwrap();
+    assert_eq!(
+        successor.properties["legacy_ids"],
+        serde_json::json!(["task:task-md-1"])
+    );
+
+    let orphan = engine.get_node("task:task-md-2").unwrap().unwrap();
+    assert_eq!(
+        orphan.name, "A row that was deleted",
+        "never renamed onto another row"
+    );
+    assert_eq!(orphan.properties["legacy_mapping"], "unresolved");
+    assert_eq!(orphan.properties["owner"], "agent:felix");
+
+    // No scan ever writes a positional id again.
+    scan(root.path(), &engine);
+    let positional: Vec<_> = engine
+        .query_nodes(Some(NodeKind::Task), None)
+        .unwrap()
+        .into_iter()
+        .filter(|n| {
+            n.id.strip_prefix("task:task-md-")
+                .is_some_and(|rest| rest.chars().all(|c| c.is_ascii_digit()))
+        })
+        .collect();
+    assert_eq!(positional.len(), 2, "only the two old nodes, untouched");
+}
+
+/// When two files claim one id, the first in sorted order keeps it and the
+/// other is reported, so the id never flips between sources from scan to scan.
+#[test]
+fn test_two_files_claiming_one_id_are_reported_not_flipped() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("docs")).unwrap();
+    for name in ["a-first", "b-second"] {
+        std::fs::write(
+            root.path().join(format!("docs/{name}.md")),
+            format!(
+                "---\ntitle: {name}\ndoc_type: proposal\nproposal_id: shared-id\n---\n# {name}\n"
+            ),
+        )
+        .unwrap();
+    }
+    let engine = GraphEngine::open(":memory:").unwrap();
+    for _ in 0..2 {
+        let report = graph_intelligence::scanner::docs::scan_docs(root.path(), &engine).unwrap();
+        assert_eq!(
+            report.id_collisions,
+            vec!["doc:shared-id (docs/b-second.md)".to_string()]
+        );
+        let node = engine.get_node("doc:shared-id").unwrap().unwrap();
+        assert_eq!(node.name, "a-first");
+        assert_eq!(node.file_path.as_deref(), Some("docs/a-first.md"));
+    }
+}
+
+/// An authored link that happens to match a frontmatter reference is not
+/// claimed by the scanner, so removing the frontmatter line does not erase it.
+/// Authored links between two reference docs survive too.
+#[test]
+fn test_scan_never_erases_or_claims_authored_links() {
+    let root = ledger_fixture();
+    std::fs::write(
+        root.path().join("docs/other-note.md"),
+        "---\ntitle: Other note\ndoc_type: reference\n---\n# Other\n",
+    )
+    .unwrap();
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    // Same source, target and relation as the frontmatter edge, written by an agent.
+    let refs = engine.get_edges_from("task:alpha-task").unwrap();
+    let scanner_edge = refs
+        .iter()
+        .find(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::References)
+        .expect("scanner edge from frontmatter")
+        .clone();
+    engine
+        .upsert_edge(&Edge {
+            properties: serde_json::json!({"note": "agent confirmed this link"}),
+            ..scanner_edge
+        })
+        .unwrap();
+    // An agent link between two rebuilt reference docs.
+    engine
+        .upsert_edge(&Edge {
+            source_id: "doc:reference-note".into(),
+            target_id: "doc:other-note".into(),
+            relation: EdgeRelation::References,
+            properties: serde_json::json!({}),
+            worktree: String::new(),
+        })
+        .unwrap();
+
+    // The scanner sees the same reference again and must not take it over.
+    scan(root.path(), &engine);
+    // Then the frontmatter line goes away.
+    write_task_doc(root.path(), "alpha-task", "open", None);
+    scan(root.path(), &engine);
+
+    let edges = engine.get_edges_from("task:alpha-task").unwrap();
+    let kept = edges
+        .iter()
+        .find(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::References)
+        .expect("authored link survives losing its frontmatter twin");
+    assert_eq!(kept.properties["note"], "agent confirmed this link");
+    assert!(kept.properties.get("origin").is_none());
+    assert!(
+        engine
+            .get_edges_from("doc:reference-note")
+            .unwrap()
+            .iter()
+            .any(|e| e.target_id == "doc:other-note"),
+        "authored link between two reference docs survives their rebuild"
+    );
 }

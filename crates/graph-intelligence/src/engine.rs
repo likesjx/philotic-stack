@@ -486,6 +486,53 @@ impl GraphEngine {
         Ok(())
     }
 
+    /// Upsert an edge a scanner derived from source files.
+    ///
+    /// The edge is tagged `origin = "scan"`, which is what lets a later scan
+    /// clear it. If an edge with the same source, target and relation already
+    /// exists without that tag, it was authored in the graph (or predates
+    /// tagging) and is left exactly as it is: a scan never rewrites or claims
+    /// an authored link.
+    pub fn upsert_scan_edge(&self, edge: &Edge) -> Result<()> {
+        let mut properties = match &edge.properties {
+            serde_json::Value::Object(map) => map.clone(),
+            _ => serde_json::Map::new(),
+        };
+        properties.insert("origin".into(), SCAN_EDGE_ORIGIN.into());
+        self.conn.execute(
+            &format!(
+                "INSERT INTO edges (source_id, target_id, relation, properties, worktree)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(source_id, target_id, relation) DO UPDATE SET
+                    properties=excluded.properties,
+                    worktree=excluded.worktree
+                 WHERE json_extract(edges.properties, '$.origin') = '{SCAN_EDGE_ORIGIN}'"
+            ),
+            params![
+                edge.source_id,
+                edge.target_id,
+                edge.relation.as_str(),
+                serde_json::Value::Object(properties).to_string(),
+                edge.worktree,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Edges a scan will never clear because they lack the scan tag: links
+    /// authored in the graph plus scanner edges written before tagging.
+    pub fn count_untagged_edges(&self) -> Result<usize> {
+        let n: i64 = self.conn.query_row(
+            &format!(
+                "SELECT COUNT(*) FROM edges WHERE json_extract(properties, '$.origin') IS NULL \
+                 OR json_extract(properties, '$.origin') != '{SCAN_EDGE_ORIGIN}'"
+            ),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(n as usize)
+    }
+
     pub fn get_edges_from(&self, node_id: &str) -> Result<Vec<Edge>> {
         let mut stmt = self.conn.prepare(
             "SELECT source_id, target_id, relation, properties, worktree
@@ -792,11 +839,11 @@ impl GraphEngine {
     /// Clear code-scan output for a worktree before it is rebuilt.
     ///
     /// Ledger nodes (see [`LEDGER_KINDS`]) are never deleted here, even when a
-    /// caller tagged them with the scanned worktree, and neither are edges that
-    /// touch one: the ledger is graph-owned state a rescan cannot recreate.
+    /// caller tagged them with the scanned worktree: the ledger is graph-owned
+    /// state a rescan cannot recreate. Only edges tagged `origin = "scan"` are
+    /// cleared, so links authored in the graph are never erased.
     pub fn clear_worktree(&self, worktree: &str) -> Result<()> {
         let ledger = ledger_kinds_sql();
-        let ledger_ids = format!("SELECT id FROM nodes WHERE kind IN ({ledger})");
         self.conn.execute(
             &format!(
                 "DELETE FROM snippets WHERE node_id IN \
@@ -804,10 +851,12 @@ impl GraphEngine {
             ),
             params![worktree],
         )?;
+        // Only edges a scanner wrote are cleared. Authored links survive even
+        // when an endpoint is a code node about to be rebuilt under the same id.
         self.conn.execute(
             &format!(
                 "DELETE FROM edges WHERE worktree = ?1 \
-                 AND source_id NOT IN ({ledger_ids}) AND target_id NOT IN ({ledger_ids})"
+                 AND json_extract(properties, '$.origin') = '{SCAN_EDGE_ORIGIN}'"
             ),
             params![worktree],
         )?;
@@ -824,8 +873,9 @@ impl GraphEngine {
         let kinds = "'worktree','branch'";
         self.conn.execute(
             &format!(
-                "DELETE FROM edges WHERE source_id IN (SELECT id FROM nodes WHERE kind IN ({kinds})) \
-                 OR target_id IN (SELECT id FROM nodes WHERE kind IN ({kinds}))"
+                "DELETE FROM edges WHERE (source_id IN (SELECT id FROM nodes WHERE kind IN ({kinds})) \
+                 OR target_id IN (SELECT id FROM nodes WHERE kind IN ({kinds}))) \
+                 AND json_extract(properties, '$.origin') = '{SCAN_EDGE_ORIGIN}'"
             ),
             [],
         )?;
@@ -858,27 +908,15 @@ impl GraphEngine {
             "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({ledger}) \
              AND file_path IS NOT NULL AND file_path != ''"
         );
-        // Edges whose source is graph-authored (no file) or a ledger node are
-        // not rebuilt from a reference doc, so only edges that a rebuilt doc
-        // node owns are cleared with it.
-        let kept_sources = format!(
-            "SELECT id FROM nodes WHERE (worktree = '' AND (file_path IS NULL OR file_path = '')) \
-             OR kind IN ({ledger})"
-        );
+        // Only scanner edges (origin=scan) are cleared; they are recreated
+        // from the files, so a removed reference disappears. Every other edge
+        // was authored in the graph and stays, even if its endpoint is a
+        // reference doc being rebuilt under the same id.
         self.conn.execute(
             &format!(
                 "DELETE FROM edges WHERE (source_id IN ({rebuilt_nodes}) \
-                 OR target_id IN ({rebuilt_nodes})) \
-                 AND source_id NOT IN ({kept_sources})"
-            ),
-            [],
-        )?;
-        // Scanner edges on ledger nodes carry origin=scan and are recreated from
-        // frontmatter, so dropping them lets a removed reference disappear.
-        // Every other edge on a ledger node was written by an agent and stays.
-        self.conn.execute(
-            &format!(
-                "DELETE FROM edges WHERE (source_id IN ({file_backed_ledger}) \
+                 OR target_id IN ({rebuilt_nodes}) \
+                 OR source_id IN ({file_backed_ledger}) \
                  OR target_id IN ({file_backed_ledger})) \
                  AND json_extract(properties, '$.origin') = '{SCAN_EDGE_ORIGIN}'"
             ),

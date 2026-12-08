@@ -100,7 +100,7 @@ pub fn scan_rust_workspace(
             metrics.modules_found += 1;
 
             // Crate contains module
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: crate_id.clone(),
                 target_id: module_id.clone(),
                 relation: EdgeRelation::Contains,
@@ -220,7 +220,7 @@ fn scan_items(
                 })?;
                 metrics.types_found += 1;
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -270,7 +270,7 @@ fn scan_items(
                 })?;
                 metrics.types_found += 1;
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -320,7 +320,7 @@ fn scan_items(
                 })?;
                 metrics.types_found += 1;
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -388,7 +388,7 @@ fn scan_items(
                     metrics.functions_found += 1;
                 }
 
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: node_id.clone(),
                     relation: if is_test {
@@ -455,7 +455,7 @@ fn scan_items(
                 if let Some(trait_n) = &imp.trait_ {
                     let trait_path = trait_n.1.to_token_stream().to_string();
                     let trait_type_id = format!("{}::{}", module_id, sanitize_id(&trait_path));
-                    engine.upsert_edge(&Edge {
+                    engine.upsert_scan_edge(&Edge {
                         source_id: impl_id.clone(),
                         target_id: trait_type_id,
                         relation: EdgeRelation::TraitImpl,
@@ -466,7 +466,7 @@ fn scan_items(
                 }
 
                 // Module contains impl block
-                engine.upsert_edge(&Edge {
+                engine.upsert_scan_edge(&Edge {
                     source_id: module_id.to_string(),
                     target_id: impl_id.clone(),
                     relation: EdgeRelation::Contains,
@@ -515,7 +515,7 @@ fn scan_items(
                             metrics.functions_found += 1;
                         }
 
-                        engine.upsert_edge(&Edge {
+                        engine.upsert_scan_edge(&Edge {
                             source_id: impl_id.clone(),
                             target_id: method_id.clone(),
                             relation: EdgeRelation::Contains,
@@ -552,7 +552,7 @@ fn scan_items(
                 let use_path = u.to_token_stream().to_string();
                 // We record a simplified edge for top-level use statements
                 if let Some(imported_crate) = extract_use_crate(&u.tree) {
-                    engine.upsert_edge(&Edge {
+                    engine.upsert_scan_edge(&Edge {
                         source_id: module_id.to_string(),
                         target_id: format!("crate:{}", imported_crate),
                         relation: EdgeRelation::Imports,
@@ -697,7 +697,7 @@ fn scan_items(
                         updated_at: now,
                     };
                     engine.upsert_node(&sub_mod_node)?;
-                    engine.upsert_edge(&Edge {
+                    engine.upsert_scan_edge(&Edge {
                         source_id: module_id.to_string(),
                         target_id: sub_mod.clone(),
                         relation: EdgeRelation::Contains,

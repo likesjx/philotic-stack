@@ -96,7 +96,7 @@ fn scan_commits(repo_root: &Path, engine: &GraphEngine, now: &chrono::DateTime<U
                 let module_id = rs_file_to_module_id(line);
                 if !module_id.is_empty() {
                     engine
-                        .upsert_edge(&Edge {
+                        .upsert_scan_edge(&Edge {
                             source_id: commit_id,
                             target_id: module_id,
                             relation: EdgeRelation::References,
@@ -294,7 +294,7 @@ fn scan_worktrees(
         })?;
 
         if let Some(ref prop_id) = linked_proposal_id {
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: prop_id.clone(),
                 target_id: wt_id,
                 relation: EdgeRelation::Drives,
@@ -387,7 +387,7 @@ fn upsert_worktree(
 
     // Write Drives edge: proposal → worktree (if linked).
     if let Some(ref prop_id) = linked_proposal_id {
-        engine.upsert_edge(&Edge {
+        engine.upsert_scan_edge(&Edge {
             source_id: prop_id.clone(),
             target_id: wt_id,
             relation: EdgeRelation::Drives,

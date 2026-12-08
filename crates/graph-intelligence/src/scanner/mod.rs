@@ -30,6 +30,17 @@ pub struct ScanResult {
     pub docs: usize,
     pub commits: usize,
     pub branches: usize,
+    /// Ledger nodes whose source file or row is gone: kept, flagged `source_missing`.
+    pub ledger_marked_missing: usize,
+    /// Ids not written because an earlier file or row in this scan claimed them.
+    pub id_collisions: Vec<String>,
+    /// Old positional task.md ids linked to their stable successor.
+    pub legacy_task_ids_mapped: usize,
+    /// Old positional task.md ids with no single matching row, left as they are.
+    pub legacy_task_ids_unresolved: Vec<String>,
+    /// Edges without the scan tag (authored, or written before tagging). A
+    /// scan never clears these; pruning stale ones is an explicit step.
+    pub untagged_edges_kept: usize,
     pub duration_ms: u64,
 }
 
@@ -67,7 +78,8 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
     }
 
     // 2. Scan docs
-    let docs_count = docs::scan_docs(root, engine)?;
+    let doc_report = docs::scan_docs(root, engine)?;
+    let docs_count = doc_report.docs;
 
     // 3. Scan git
     let git_path = root.join(&config.git_repo);
@@ -119,7 +131,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         // Link system to all crates
         let crates = engine.query_nodes(Some(NodeKind::Crate), None)?;
         for c in &crates {
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: system_id.clone(),
                 target_id: c.id.clone(),
                 relation: EdgeRelation::Contains,
@@ -131,7 +143,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         // Link system to all domains
         let domains = engine.query_nodes(Some(NodeKind::Domain), None)?;
         for d in &domains {
-            engine.upsert_edge(&Edge {
+            engine.upsert_scan_edge(&Edge {
                 source_id: system_id.clone(),
                 target_id: d.id.clone(),
                 relation: EdgeRelation::Governs,
@@ -169,6 +181,11 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
         docs: docs_count,
         commits,
         branches,
+        ledger_marked_missing: doc_report.ledger_marked_missing,
+        id_collisions: doc_report.id_collisions,
+        legacy_task_ids_mapped: doc_report.legacy_task_ids_mapped,
+        legacy_task_ids_unresolved: doc_report.legacy_task_ids_unresolved,
+        untagged_edges_kept: engine.count_untagged_edges().unwrap_or(0),
         duration_ms: duration.as_millis() as u64,
     };
 
