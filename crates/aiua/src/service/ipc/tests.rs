@@ -560,6 +560,9 @@ mod heal_memory_token {
 
     #[tokio::test]
     async fn budget_throttled_heal_serves_live_config_without_minting() {
+        let _env_guard = ipc_env_guard();
+        let _vault_key =
+            VaultKeyEnv::set(&base64::engine::general_purpose::STANDARD.encode([7u8; 32]));
         // Shared-vault scenario: guest A's heal just re-minted and
         // consumed the vault's budget; guest B's heal inside the window
         // must receive the LIVE (already-rotated) config, not a bare
@@ -587,6 +590,9 @@ mod heal_memory_token {
 
     #[tokio::test]
     async fn heal_without_admin_credential_refuses_with_typed_error() {
+        let _env_guard = ipc_env_guard();
+        let _vault_key =
+            VaultKeyEnv::set(&base64::engine::general_purpose::STANDARD.encode([7u8; 32]));
         let (graph, _ref) = graph_with_registered_vault("self_x", "mk_stale");
         let attempts = Mutex::new(HashMap::new());
         let resp = IpcServer::handle_heal_memory_token(&graph, None, &attempts, "self_x").await;

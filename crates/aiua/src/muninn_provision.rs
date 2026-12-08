@@ -644,6 +644,11 @@ mod tests {
 
     #[test]
     fn admin_credential_prefers_secret_record() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
+        let _vault_key = crate::service::ipc::tests::VaultKeyEnv::set(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [7u8; 32],
+        ));
         let (_s, domain) = open_domain();
         // Fallback source present…
         domain
@@ -796,6 +801,11 @@ mod tests {
 
     #[tokio::test]
     async fn provisioning_remints_stale_token_in_place() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
+        let _vault_key = crate::service::ipc::tests::VaultKeyEnv::set(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [7u8; 32],
+        ));
         // The 2026-07-20/21 recurrence: vault registered, MuninnDB key store
         // wiped → stored token 401s. Provisioning must re-mint and rotate the
         // secret IN PLACE (same secret_ref) instead of skipping on registry

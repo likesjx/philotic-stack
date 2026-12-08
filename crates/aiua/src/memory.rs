@@ -560,6 +560,11 @@ mod tests {
 
     #[test]
     fn vault_registry_with_valid_secret_builds_config() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
+        let _vault_key = crate::service::ipc::tests::VaultKeyEnv::set(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [7u8; 32],
+        ));
         let (_storage, domain) = open_domain();
 
         let secret_ref = store_secret(
@@ -597,6 +602,11 @@ mod tests {
 
     #[test]
     fn vault_registry_skips_non_muninn_provider_secrets() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
+        let _vault_key = crate::service::ipc::tests::VaultKeyEnv::set(&base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            [7u8; 32],
+        ));
         let (_storage, domain) = open_domain();
 
         let muninn_ref = store_secret(

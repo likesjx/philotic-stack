@@ -484,11 +484,25 @@ mod tests {
     use base64::Engine;
     use std::sync::Arc;
 
-    fn set_test_key() {
+    /// Every test here that reads or writes process-wide vault env vars holds
+    /// the crate's one test env lock (`ipc_env_guard`). Tests run as threads of
+    /// one process, so a key swapped or removed here under a private lock broke
+    /// unrelated IPC and startup tests mid-run (missing key, or `aead::Error`
+    /// when another test decrypted with a different key).
+    fn env_guard() -> std::sync::MutexGuard<'static, ()> {
+        crate::service::ipc::tests::ipc_env_guard()
+    }
+
+    /// Takes the shared env lock and sets the test root key; keep the returned
+    /// guard alive for the whole test.
+    #[must_use]
+    fn set_test_key() -> std::sync::MutexGuard<'static, ()> {
+        let guard = env_guard();
         let key = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
         unsafe {
             std::env::set_var("PHILOTIC_VAULT_MASTER_KEY", key);
         }
+        guard
     }
 
     fn access(role: &str) -> SecretAccess {
@@ -514,6 +528,7 @@ mod tests {
 
     #[test]
     fn private_credential_file_wins_over_the_environment() {
+        let _env = env_guard();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("philotic-vault-master-key");
         let credential = base64::engine::general_purpose::STANDARD.encode([9u8; 32]);
@@ -551,7 +566,7 @@ mod tests {
 
     #[test]
     fn sync_roles_opens_an_existing_entry_to_new_roles_without_touching_the_key() {
-        set_test_key();
+        let _env = set_test_key();
         let graph = GraphDomain::new(Arc::new(
             SqliteGraphStorage::open(":memory:").unwrap().adapter(),
         ));
@@ -621,7 +636,7 @@ mod tests {
 
     #[test]
     fn sync_roles_is_idempotent() {
-        set_test_key();
+        let _env = set_test_key();
         let graph = GraphDomain::new(Arc::new(
             SqliteGraphStorage::open(":memory:").unwrap().adapter(),
         ));
@@ -634,7 +649,7 @@ mod tests {
 
     #[test]
     fn sync_roles_refuses_the_cases_where_a_grant_would_mislead() {
-        set_test_key();
+        let _env = set_test_key();
         let graph = GraphDomain::new(Arc::new(
             SqliteGraphStorage::open(":memory:").unwrap().adapter(),
         ));
@@ -666,7 +681,7 @@ mod tests {
 
     #[test]
     fn vault_round_trips_secret_with_role_policy() {
-        set_test_key();
+        let _env = set_test_key();
         let storage = SqliteGraphStorage::open(":memory:").unwrap();
         let graph = GraphDomain::new(Arc::new(storage.adapter()));
         let secret_ref = store_secret(
@@ -700,7 +715,7 @@ mod tests {
     /// secrets encrypted in one context become undecryptable in the other.
     #[test]
     fn env_key_wins_over_file_key() {
-        set_test_key();
+        let _env = set_test_key();
 
         let dir = std::env::temp_dir().join(format!(
             "philotic-vault-test-{}",
@@ -745,16 +760,9 @@ mod tests {
         assert!(err.contains("exactly 32 bytes"));
     }
 
-    /// Serializes tests that mutate PHILOTIC_VAULT_KEY_ID; without this the two
-    /// vault_key_account tests race each other under the parallel test runner.
-    fn key_id_env_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|poison| poison.into_inner())
-    }
-
     #[test]
     fn vault_key_account_defaults_when_unset() {
-        let _guard = key_id_env_lock();
+        let _env = env_guard();
         unsafe {
             std::env::remove_var("PHILOTIC_VAULT_KEY_ID");
         }
@@ -763,7 +771,7 @@ mod tests {
 
     #[test]
     fn vault_key_account_uses_override_when_present() {
-        let _guard = key_id_env_lock();
+        let _env = env_guard();
         unsafe {
             std::env::set_var("PHILOTIC_VAULT_KEY_ID", "hotel-alpha");
         }
