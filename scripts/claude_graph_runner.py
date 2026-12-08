@@ -39,6 +39,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 AGENT = os.environ.get("IG_RUNNER_AGENT", "claude-local")
+# Task owners this runner answers to: its runner alias plus the agent the alias
+# is bound to (agent:rowan). Owners point at stable agent ids; the old owner
+# string stays as an alias (agent-setup contract with Priti, Dec 8).
+OWNERS = {AGENT, *filter(None, os.environ.get("IG_RUNNER_OWNERS", "agent:rowan").split(","))}
 GRAPH_URL = os.environ.get("IG_GRAPH_URL", "http://127.0.0.1:8900").rstrip("/")
 GRAPH_TOKEN = os.environ.get("PHILOTIC_GRAPH_TOKEN", "")
 CLAUDE_BIN = os.environ.get("IG_RUNNER_CLAUDE_BIN", "claude")
@@ -152,8 +156,8 @@ def acceptance_ok(cmd: str) -> bool:
 def evaluate(node: dict, active_task_ids: set[str], blockers: list[dict]) -> Candidate:
     c = Candidate(node)
     p = c.props
-    if p.get("owner") != AGENT:
-        c.reasons.append(f"owner is {p.get('owner')!r}, not {AGENT!r}")
+    if p.get("owner") not in OWNERS:
+        c.reasons.append(f"owner is {p.get('owner')!r}, not one of {sorted(OWNERS)!r}")
     status = str(p.get("status", "")).lower()
     if status not in ELIGIBLE_STATUSES:
         c.reasons.append(f"status {status or 'unset'!r} is not open")
@@ -195,7 +199,7 @@ def blockers_for(task_id: str) -> list[dict]:
 
 
 def candidates() -> list[Candidate]:
-    tasks = [n for n in (get("/api/nodes?kind=task") or []) if (n.get("properties") or {}).get("owner") == AGENT]
+    tasks = [n for n in (get("/api/nodes?kind=task") or []) if (n.get("properties") or {}).get("owner") in OWNERS]
     active = active_task_ids()
     result = [evaluate(n, active, blockers_for(n["id"])) for n in tasks]
 
@@ -257,7 +261,7 @@ def dead_runs(stale_after: float = STALE_AFTER_S) -> list[dict]:
     out = []
     for n in get("/api/nodes?kind=task") or []:
         p = n.get("properties") or {}
-        if p.get("owner") != AGENT or p.get("claimed_by") != AGENT:
+        if p.get("owner") not in OWNERS or p.get("claimed_by") != AGENT:
             continue
         if str(p.get("status", "")).lower() != "in_progress":
             continue
@@ -317,7 +321,7 @@ def reserve(task: Candidate, session_id: str) -> str | None:
     fresh = get_node(task.id)
     fp = fresh.get("properties") or {}
     if (fresh.get("updated_at") != selected or str(fp.get("status", "")).lower() not in ELIGIBLE_STATUSES
-            or fp.get("owner") != AGENT or fp.get("autorun") is not True):
+            or fp.get("owner") not in OWNERS or fp.get("autorun") is not True):
         print(f"{task.id} changed since it was selected; not claiming")
         return None
     body = {"properties": {"status": "in_progress", "claimed_by": AGENT, "claim_session": session_id,

@@ -134,6 +134,11 @@ class RunnerUnitTest(unittest.TestCase):
     def test_eligible_task(self):
         self.assertTrue(self.r.evaluate(self.task(), set(), []).eligible)
 
+    def test_owner_by_stable_agent_id(self):
+        # Owners point at stable agent ids; claude-local is Rowan's runner alias.
+        self.assertTrue(self.r.evaluate(self.task(owner="agent:rowan"), set(), []).eligible)
+        self.assertFalse(self.r.evaluate(self.task(owner="agent:theo"), set(), []).eligible)
+
     def test_gates(self):
         cases = {
             "owner": self.task(owner="codex"),
