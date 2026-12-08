@@ -62,6 +62,7 @@ pub fn is_read_only_capability(kind: &str) -> bool {
             | "life.patch.list"
             | "life.list"
             | "life.ontology"
+            | "ig.task.read"
     )
     // life.patch.apply is a WRITE (vocabulary mutation) — stays sequential.
 }
