@@ -5,6 +5,6 @@
 -A INPUT -i docker0 -p tcp -m multiport --dports 8911,8912,9100 -j ACCEPT
 -A INPUT -i eth0 -p tcp -m multiport --dports 8911,8912,9100 -j DROP
 # PROPOSED, not live (Memory MCP runbook, Step 0): the native-memory pilot
-# listens with mTLS on the Traefik bridge gateway 172.18.0.1:19101.
-# -A INPUT -i br+ -p tcp -m tcp --dport 19101 -j ACCEPT
-# -A INPUT -i eth0 -p tcp -m tcp --dport 19101 -j DROP
+# listens with mTLS on the Traefik bridge gateway 172.18.0.1:19101; without
+# this accept, ufw drops Traefik's connections and the route returns 504.
+# -A INPUT -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT

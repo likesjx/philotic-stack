@@ -151,26 +151,39 @@ Read-only checks, 2026-12-08 02:43 UTC:
 - The repo copy of the host firewall (`iptables-mcp.rules`) admits only 8911,
   8912 and 9100 from Docker bridges; 19101 is not listed.
 
-Two causes fit a timeout, and one read settles it (Jared, on the VPS):
+Follow-up read, 2026-12-08 03:39 UTC (`sudo -n iptables -S INPUT`, `ss`):
+
+- The listener is healthy: `ss` shows Recv-Q 0 of 4096.
+- INPUT policy is ACCEPT, then `ts-input`, then the MCP accepts for
+  8911, 8912 and 9100 on `br+` and `docker0`, then the `ufw-*` chains. No rule
+  mentions 19101, so traffic from Traefik's bridge falls through to ufw, which
+  drops it silently (a timeout, not a refusal). The exact ufw rule was not printed.
+
+**Cause: host firewall.** Fix (needs Jared's yes), narrowest form, Traefik's bridge only:
 
 ```bash
-sudo iptables -S INPUT
-ss -ltn 'sport = :19101'
+# live, takes effect at once; inserted next to the existing MCP accepts
+sudo iptables -I INPUT 2 -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT
 ```
 
-- If INPUT drops by default and has no accept for 19101 on the bridges (and
-  `ss` shows Recv-Q 0): it is the firewall. Fix — add these two lines next to
-  the existing MCP lines in `/etc/iptables/rules.v4`, then
-  `sudo iptables-restore < /etc/iptables/rules.v4`:
+Persist it by adding the same rule as an `-A INPUT ...` line next to the 8911/8912/9100
+lines in `/etc/iptables/rules.v4`. Do not reload the whole file with
+`iptables-restore`, because ufw's chains live in the same tables.
 
-  ```
-  -A INPUT -i br+ -p tcp -m tcp --dport 19101 -j ACCEPT
-  -A INPUT -i eth0 -p tcp -m tcp --dport 19101 -j DROP
-  ```
+Check from outside afterwards:
 
-  Rollback: remove the two lines and restore again. The listener is bound to the
-  private bridge address, so the eth0 line is belt and braces.
-- If `ss` shows Recv-Q at or near Send-Q (a full accept queue), or INPUT already
-  accepts `lo` and still the host times out: the membrane has stopped accepting
-  connections. Fix — restart only the `mcp-membrane-native-memory-pilot` guest
-  through the hotel, not the hotel itself; the incumbent routes are untouched.
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' https://mcp.jaredlikes.com/.well-known/oauth-protected-resource/native-memory/mcp   # 200
+```
+
+Rollback:
+
+```bash
+sudo iptables -D INPUT -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT
+```
+
+and remove the line from `rules.v4`.
+
+Open question: the host's own connection to `172.18.0.1:19101` also timed out,
+which ufw usually lets through on `lo`. If the outside check still fails after
+the rule, read `sudo iptables -S ufw-before-input` and `ufw-user-input` next.
