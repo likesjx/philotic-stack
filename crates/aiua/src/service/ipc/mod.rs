@@ -3982,6 +3982,7 @@ impl IpcServer {
                 endpoint_id,
                 tool_name,
                 caller_id,
+                principal,
             } => {
                 let started = std::time::Instant::now();
                 let resolved = Self::resolve_runner_tool(
@@ -3992,27 +3993,33 @@ impl IpcServer {
                     &endpoint_id,
                     &tool_name,
                     &caller_id,
+                    principal.as_ref(),
                 )
                 .await;
+                let observed_caller = resolved
+                    .as_ref()
+                    .map(|resolved| resolved.caller.caller_id.clone())
+                    .unwrap_or_else(|_| caller_id.clone());
                 runner_tools::NativeToolObservation {
                     phase: "discovery",
                     allowed: resolved.is_ok(),
                     endpoint: &endpoint_id,
                     exposed_tool: &tool_name,
-                    caller: &caller_id,
+                    caller: &observed_caller,
                     session: "",
                     turn: "",
                     operation: resolved
                         .as_ref()
                         .ok()
-                        .map(|(descriptor, _, _, _)| descriptor.name.as_str()),
+                        .map(|resolved| resolved.descriptor.name.as_str()),
                     elapsed: started.elapsed(),
                 }
                 .emit();
                 match resolved {
-                    Ok((descriptor, _, _, _)) => {
-                        IpcResponse::success("runner_tool", Some(serde_json::json!(descriptor)))
-                    }
+                    Ok(resolved) => IpcResponse::success(
+                        "runner_tool",
+                        Some(serde_json::json!(resolved.descriptor)),
+                    ),
                     Err(error) => IpcResponse::error(
                         "runner_tool",
                         "RUNNER_TOOL_UNAVAILABLE",
@@ -4028,6 +4035,7 @@ impl IpcServer {
                 caller_id,
                 session_id,
                 turn_id,
+                principal,
             } => {
                 Self::invoke_runner_tool(
                     graph,
@@ -4043,6 +4051,7 @@ impl IpcServer {
                     &caller_id,
                     &session_id,
                     &turn_id,
+                    principal.as_ref(),
                 )
                 .await
             }

@@ -827,6 +827,7 @@ async fn real_native_graph_old_new_hotel_runner_binary_matrix() {
                         endpoint_id: "compat".into(),
                         tool_name: "node-recall".into(),
                         caller_id: "fixture-caller".into(),
+                        principal: None,
                     })
                     .await
                     .unwrap();
@@ -844,6 +845,7 @@ async fn real_native_graph_old_new_hotel_runner_binary_matrix() {
                         caller_id: "fixture-caller".into(),
                         session_id: "compat-native".into(),
                         turn_id: "compat-native".into(),
+                        principal: None,
                     })
                     .await
                     .unwrap();

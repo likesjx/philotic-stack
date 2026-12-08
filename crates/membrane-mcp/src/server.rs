@@ -530,6 +530,7 @@ async fn runner_tool_descriptor(
                 endpoint_id: endpoint_id.into(),
                 tool_name: tool_name.into(),
                 caller_id: caller_id.into(),
+                principal: None,
             })
             .await
             .ok()?
@@ -586,6 +587,7 @@ async fn handle_tools_list(
                                 !is_runner_tool(tool)
                                     || caller.scopes.iter().any(|scope| scope == &tool.name)
                             }),
+                        McpAuthScheme::OAuthResource(_) => false,
                         McpAuthScheme::None => is_loopback,
                     }
                 }
@@ -619,6 +621,7 @@ async fn handle_tools_list(
                         .ok()
                     })
                     .is_some(),
+                McpAuthScheme::OAuthResource(_) => false,
                 McpAuthScheme::None => is_loopback,
             }
         })

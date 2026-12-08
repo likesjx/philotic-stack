@@ -970,6 +970,10 @@ pub enum IpcRequest {
         /// callers from an older prototype fail closed at the hotel.
         #[serde(default)]
         caller_id: String,
+        /// Attested OAuth caller for an `oauth_resource` endpoint. The hotel
+        /// admits it against the endpoint binding and derives the caller id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<ansible_mesh_core::mcp_route::McpOAuthPrincipal>,
     },
     /// Deterministic local execution with hotel-owned authority and reply pins.
     InvokeRunnerTool {
@@ -980,6 +984,8 @@ pub enum IpcRequest {
         caller_id: String,
         session_id: String,
         turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        principal: Option<ansible_mesh_core::mcp_route::McpOAuthPrincipal>,
     },
     ProtectedAuthority(ansible_mesh_core::privacy_rpc::ProtectedAuthorityRequest),
     /// Connect and register as an active materialized guest

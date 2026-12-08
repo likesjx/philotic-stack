@@ -360,6 +360,12 @@ pub fn build_inbound_request(
             caller_id: envelope.sender.id.clone().unwrap_or_default(),
             session_id: envelope.session_id.clone(),
             turn_id: envelope.turn_id.clone(),
+            // Present only for an oauth_resource endpoint; the hotel admits it
+            // against that endpoint's binding. A malformed value is dropped and
+            // the hotel then fails the OAuth call closed.
+            principal: serde_json::from_value(envelope.raw_transport["oauth_principal"].clone())
+                .ok()
+                .flatten(),
         };
     }
     if target_kind == Some("native_memory") {

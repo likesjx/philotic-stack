@@ -336,6 +336,11 @@ pub fn authorize_call(
                 .ok_or_else(|| AuthError::Missing("missing Authorization: Bearer header".into()))?;
             check_bearer_token(tool_name, token, grants, vault_cache, vault, allotment)
         }
+        // OAuth resources are admitted by the hotel against an attested
+        // introspection principal, never by this bearer/loopback check.
+        McpAuthScheme::OAuthResource(_) => Err(AuthError::Missing(
+            "OAuth resource authentication required".into(),
+        )),
         McpAuthScheme::None => check_none_auth(is_loopback),
     }
 }
