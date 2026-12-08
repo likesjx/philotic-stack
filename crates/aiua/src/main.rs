@@ -10770,6 +10770,7 @@ mod tests {
     /// own key name, readable by the membrane role only.
     #[test]
     fn telegram_token_migration_moves_plaintext_to_a_membrane_only_vault_ref() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
         unsafe {
             std::env::set_var(
                 "PHILOTIC_VAULT_MASTER_KEY",
@@ -10830,6 +10831,7 @@ mod tests {
 
     #[test]
     fn provider_api_key_migration_moves_plaintext_to_vault_ref() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
         unsafe {
             std::env::set_var(
                 "PHILOTIC_VAULT_MASTER_KEY",
@@ -10907,6 +10909,9 @@ mod tests {
 
     #[test]
     fn text_startup_test_injects_stub_response_into_model_guest() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
+        let _vault_key =
+            crate::service::ipc::tests::VaultKeyEnv::set(&BASE64_STANDARD.encode([7u8; 32]));
         let storage = SqliteGraphStorage::open(":memory:").expect("open sqlite");
         let graph_domain = GraphDomain::new(Arc::new(storage.adapter()));
         let guests = default_guest_seed("startup-test-hotel");
@@ -10939,6 +10944,9 @@ mod tests {
 
     #[test]
     fn gemini_oauth_startup_test_injects_fake_base_url_into_model_guest() {
+        let _env_guard = crate::service::ipc::tests::ipc_env_guard();
+        let _vault_key =
+            crate::service::ipc::tests::VaultKeyEnv::set(&BASE64_STANDARD.encode([7u8; 32]));
         let storage = SqliteGraphStorage::open(":memory:").expect("open sqlite");
         let graph_domain = GraphDomain::new(Arc::new(storage.adapter()));
         let guests = default_guest_seed("startup-test-hotel");

@@ -2914,6 +2914,7 @@ mod tests {
 
     #[tokio::test]
     async fn guest_spawn_scrubs_vault_master_key_and_unlisted_env() {
+        let _env_lock = crate::service::ipc::tests::ipc_env_guard();
         let dump = std::env::temp_dir().join(format!(
             "philotic-guest-env-{}-{}.txt",
             std::process::id(),
@@ -2990,6 +2991,9 @@ mod tests {
         assert!(!body.contains("LISTEN_FDNAMES="), "{body}");
     }
 
+    /// Restores one env var on drop. Tests using it must also hold the crate's
+    /// shared test env lock (`ipc_env_guard`): these set the vault master key to
+    /// synthetic values, which broke unrelated vault tests running in parallel.
     struct EnvGuard {
         key: &'static str,
         prev: Option<std::ffi::OsString>,
@@ -3016,6 +3020,7 @@ mod tests {
 
     #[tokio::test]
     async fn philotic_web_gets_a_mode_0400_key_file_and_other_guests_do_not() {
+        let _env_lock = crate::service::ipc::tests::ipc_env_guard();
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("philotic-web");
         std::fs::write(&bin, "#!/bin/sh\nenv | sort > \"$1\"\n").unwrap();
@@ -3083,6 +3088,7 @@ mod tests {
 
     #[tokio::test]
     async fn separate_web_unit_does_not_write_the_handoff_file() {
+        let _env_lock = crate::service::ipc::tests::ipc_env_guard();
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("philotic-web");
         std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
