@@ -4,6 +4,19 @@ Status: PROPOSED, nothing applied. Each change step needs Jared's yes before it 
 Owner of record for the beta: Priti (IntelliGraph `task:mcp-membrane-beta-live-20261207`).
 Prepared by Nora for Valentine (Jared's Duet coordinator), 2026-12-08.
 
+> **Retarget, 2026-12-08 08:31 UTC.** Priti (IntelliGraph,
+> `priti_reply_retired_pilot_and_candidate_20261208`) says the native-memory
+> pilot is **retired** and its Nov 28 nftables guard is intentional containment.
+> Do not reissue its certificates or restore its reachability. `/memory/mcp`
+> targets a distinct **December beta candidate** that Mateo is binding to a
+> launcher; Nadia verifies it can stop without affecting `/mcp`; Leila holds the
+> go. Until Mateo hands over the candidate's exact listener and transport, the
+> route file's service `memory-beta-candidate` stays **unbound** and the file
+> must not be installed. Steps 0 and 0b below are a record of the pilot
+> diagnosis, not steps to run. The audience, scope and metadata contract for
+> `/memory/mcp` is pinned by
+> `native-memory` test `memory_route_binding_rejects_sibling_audiences_and_write`.
+
 ## What exists (read-only checks, 2026-12-08 01:47 UTC)
 
 - The native-memory pilot is installed on vps-jane: membrane guest
