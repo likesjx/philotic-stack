@@ -1,0 +1,47 @@
+# PROPOSED, NOT LIVE. Traefik dynamic config for the Memory MCP connector at
+# https://mcp.jaredlikes.com/memory/mcp on vps-jane.
+# Live path once approved: /home/deploy/traefik/dynamic/memory-oauth.yml (file
+# provider, watched; no Traefik restart).
+#
+# It reuses the running native-memory pilot backend: the `native-memory-pilot`
+# service and its mTLS serversTransport are defined in the live
+# native-memory-pilot.yml (backend https://172.18.0.1:19101, membrane guest
+# mcp-membrane-native-memory-pilot). Routers in this file only add the
+# /memory paths; the /native-memory routes are left as they are.
+#
+# membrane-mcp serves only /mcp and /.well-known/oauth-protected-resource[/*],
+# so both routers rewrite the path, as the pilot's routers do. The resource
+# URL and metadata URL the membrane advertises come from its ingress config
+# (oauth.resource, oauth.metadata_url), which must be changed to the /memory
+# values in the same change, or the issuer and Claude will see a mismatch.
+#
+# Rollback: delete this file. /memory/mcp returns 404 again.
+http:
+  routers:
+    memory-oauth-mcp:
+      rule: "Host(`mcp.jaredlikes.com`) && Path(`/memory/mcp`)"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: letsencrypt
+      middlewares:
+        - memory-oauth-mcp-path
+      service: native-memory-pilot@file
+
+    memory-oauth-discovery:
+      rule: "Host(`mcp.jaredlikes.com`) && Path(`/.well-known/oauth-protected-resource/memory/mcp`)"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: letsencrypt
+      middlewares:
+        - memory-oauth-discovery-path
+      service: native-memory-pilot@file
+
+  middlewares:
+    memory-oauth-mcp-path:
+      replacePath:
+        path: "/mcp"
+    memory-oauth-discovery-path:
+      replacePath:
+        path: "/.well-known/oauth-protected-resource"
