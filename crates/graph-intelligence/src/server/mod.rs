@@ -197,20 +197,111 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     let http_listener = tokio::net::TcpListener::bind(&http_addr).await?;
     let mcp_listener = tokio::net::TcpListener::bind(&mcp_addr).await?;
 
-    // Run both servers concurrently
+    // Run both servers until a stop signal arrives, then drain them.
+    //
+    // A supervisor (the hotel, launchd, systemd) stops a service with SIGTERM,
+    // not Ctrl-C. Before this, SIGTERM killed the process mid-request, which is
+    // what left the stop path unproven. Now SIGTERM or Ctrl-C stops both
+    // listeners from accepting, lets in-flight requests finish, and returns
+    // within a bounded grace so the supervisor's own escalation never has to
+    // fire on a healthy server.
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let mut http_stop = stop_rx.clone();
+    let mut mcp_stop = stop_rx;
+    let mut http = tokio::spawn(async move {
+        axum::serve(http_listener, http_router)
+            .with_graceful_shutdown(async move {
+                let _ = http_stop.wait_for(|stop| *stop).await;
+            })
+            .await
+    });
+    let mut mcp = tokio::spawn(async move {
+        axum::serve(mcp_listener, mcp_router)
+            .with_graceful_shutdown(async move {
+                let _ = mcp_stop.wait_for(|stop| *stop).await;
+            })
+            .await
+    });
+
     tokio::select! {
-        res = axum::serve(http_listener, http_router) => {
-            res.map_err(|e| anyhow::anyhow!("HTTP server error: {}", e))?;
+        res = &mut http => {
+            let _ = stop_tx.send(true);
+            server_exit("HTTP", res)?;
         }
-        res = axum::serve(mcp_listener, mcp_router) => {
-            res.map_err(|e| anyhow::anyhow!("MCP server error: {}", e))?;
+        res = &mut mcp => {
+            let _ = stop_tx.send(true);
+            server_exit("MCP", res)?;
         }
-        _ = tokio::signal::ctrl_c() => {
-            eprintln!("Shutting down...");
+        signal = stop_signal() => {
+            eprintln!("Received {signal}, shutting down...");
+            let _ = stop_tx.send(true);
+            let grace = shutdown_grace();
+            let drained = tokio::time::timeout(grace, async {
+                let _ = (&mut http).await;
+                let _ = (&mut mcp).await;
+            })
+            .await;
+            if drained.is_err() {
+                eprintln!(
+                    "Shutdown grace of {}ms elapsed with connections still open; exiting anyway",
+                    grace.as_millis()
+                );
+                http.abort();
+                mcp.abort();
+            } else {
+                eprintln!("Shutdown complete");
+            }
         }
     }
 
     Ok(())
+}
+
+fn server_exit(
+    name: &str,
+    res: std::result::Result<std::io::Result<()>, tokio::task::JoinError>,
+) -> Result<()> {
+    match res {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(anyhow::anyhow!("{name} server error: {e}")),
+        Err(e) => Err(anyhow::anyhow!("{name} server task failed: {e}")),
+    }
+}
+
+/// How long in-flight requests get after a stop signal. Kept short so it
+/// stays inside the hotel's own stop grace (default 5s), which escalates to
+/// SIGKILL for the whole process group if this process overruns it.
+fn shutdown_grace() -> std::time::Duration {
+    let ms = std::env::var("PHILOTIC_GRAPH_SHUTDOWN_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(3_000)
+        .min(60_000);
+    std::time::Duration::from_millis(ms)
+}
+
+/// Resolves on the first of SIGTERM or Ctrl-C (SIGINT), naming which.
+async fn stop_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        match signal(SignalKind::terminate()) {
+            Ok(mut term) => tokio::select! {
+                _ = term.recv() => "SIGTERM",
+                _ = tokio::signal::ctrl_c() => "SIGINT",
+            },
+            Err(e) => {
+                eprintln!("Could not install SIGTERM handler ({e}); Ctrl-C only");
+                let _ = tokio::signal::ctrl_c().await;
+                "SIGINT"
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+        "SIGINT"
+    }
 }
 
 #[cfg(test)]
