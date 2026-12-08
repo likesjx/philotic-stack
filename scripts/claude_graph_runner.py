@@ -73,7 +73,9 @@ RUNNER_MCP = REPO / ".claude" / "runner" / "mcp.json"
 
 
 class GraphError(RuntimeError):
-    pass
+    def __init__(self, msg: str, status: int | None = None):
+        super().__init__(msg)
+        self.status = status
 
 
 def _request(method: str, path: str, body: dict | None = None) -> object:
@@ -90,7 +92,7 @@ def _request(method: str, path: str, body: dict | None = None) -> object:
         with urllib.request.urlopen(req, timeout=30) as resp:
             raw = resp.read()
     except urllib.error.HTTPError as e:
-        raise GraphError(f"{method} {path} -> HTTP {e.code}: {e.read()[:300]!r}") from e
+        raise GraphError(f"{method} {path} -> HTTP {e.code}: {e.read()[:300]!r}", e.code) from e
     except urllib.error.URLError as e:
         raise GraphError(f"{method} {path} -> {e.reason}") from e
     return json.loads(raw) if raw else {}
@@ -106,6 +108,11 @@ def post(path: str, body: dict) -> object:
 
 def q(node_id: str) -> str:
     return urllib.parse.quote(node_id, safe="")
+
+
+def get_node(node_id: str) -> dict:
+    n = get(f"/api/nodes/{q(node_id)}")
+    return n.get("node", n) if isinstance(n, dict) else {}
 
 
 # ── task selection ─────────────────────────────────────────────────────────
@@ -224,6 +231,111 @@ def worktree_path(slug: str) -> Path:
 
 def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+STALE_AFTER_S = TIMEOUT_S + ACCEPT_TIMEOUT_S + 600
+
+
+def _age_s(stamp: object) -> float | None:
+    try:
+        dt = datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - dt).total_seconds()
+
+
+def dead_runs(stale_after: float = STALE_AFTER_S) -> list[dict]:
+    """Tasks this agent claimed whose run never reported back.
+
+    A run always ends by moving its task out of in_progress, so an
+    in_progress claim older than the longest possible run belongs to a run
+    that died (crash, reboot, kill). Its task is never picked up again: it
+    stays out of ELIGIBLE_STATUSES and is reconciled to `blocked` for review.
+    """
+    out = []
+    for n in get("/api/nodes?kind=task") or []:
+        p = n.get("properties") or {}
+        if p.get("owner") != AGENT or p.get("claimed_by") != AGENT:
+            continue
+        if str(p.get("status", "")).lower() != "in_progress":
+            continue
+        age = _age_s(p.get("claimed_at"))
+        if age is not None and age > stale_after:
+            out.append(n)
+    return out
+
+
+def reconcile_dead_runs(dry_run: bool = False, stale_after: float = STALE_AFTER_S) -> list[str]:
+    """Mark each dead run's task blocked, once, without re-running it."""
+    done = []
+    for n in dead_runs(stale_after):
+        p = n.get("properties") or {}
+        dead_session = str(p.get("claim_session") or "unknown")
+        started = bool(p.get("worker_started_at"))
+        blocker = (f"runner run {dead_session} stopped without reporting back "
+                   f"(worker {'started' if started else 'never started'}); not re-run, needs review")
+        if dry_run:
+            print(f"would mark {n['id']} blocked: {blocker}")
+            done.append(n["id"])
+            continue
+        body = {"properties": {"status": "blocked", "blocker": blocker, "dead_run_session": dead_session,
+                               "reconciled_at": now()},
+                "agent": AGENT, "session": dead_session, "reason": "graph runner reconciled a dead run"}
+        if n.get("updated_at"):
+            body["expected_updated_at"] = n["updated_at"]
+        try:
+            post(f"/api/nodes/{q(n['id'])}/update", body)
+        except GraphError as e:
+            if e.status == 409:
+                print(f"{n['id']} changed while reconciling; leaving it for the next run")
+                continue
+            raise
+        post("/api/decide", {"target_node": n["id"], "action": "status_change", "from_value": "in_progress",
+                             "to_value": "blocked", "reason": blocker, "agent": AGENT, "session": dead_session,
+                             "evidence": [f"session:{dead_session}"]})
+        try:
+            if get_node(dead_session).get("properties", {}).get("status") == "active":
+                post("/api/session/close", {"session_id": dead_session, "summary": f"blocked: {blocker}"})
+        except GraphError:
+            pass  # the session node may never have been created
+        print(f"{n['id']}: blocked ({blocker})")
+        done.append(n["id"])
+    return done
+
+
+def reserve(task: Candidate, session_id: str) -> str | None:
+    """Reserve exactly the task revision that was selected, once.
+
+    Re-reads the task and refuses if it moved since selection, then claims it
+    with the server's revision fence (`expected_updated_at`, 409 on a race).
+    A server without the fence ignores it, so the claim_session read-back
+    stays as the second check. Returns the reserved revision, or None.
+    """
+    selected = task.node.get("updated_at")
+    fresh = get_node(task.id)
+    fp = fresh.get("properties") or {}
+    if (fresh.get("updated_at") != selected or str(fp.get("status", "")).lower() not in ELIGIBLE_STATUSES
+            or fp.get("owner") != AGENT or fp.get("autorun") is not True):
+        print(f"{task.id} changed since it was selected; not claiming")
+        return None
+    body = {"properties": {"status": "in_progress", "claimed_by": AGENT, "claim_session": session_id,
+                           "claimed_at": now(), "reserved_revision": selected},
+            "agent": AGENT, "session": session_id, "reason": "graph runner claimed task"}
+    if selected:
+        body["expected_updated_at"] = selected
+    try:
+        post(f"/api/nodes/{q(task.id)}/update", body)
+    except GraphError as e:
+        if e.status == 409:
+            print(f"claim on {task.id} lost the revision race; not claiming")
+            return None
+        raise
+    if (get_node(task.id).get("properties") or {}).get("claim_session") != session_id:
+        print(f"claim on {task.id} lost to another writer; stopping")
+        return None
+    return selected or ""
 
 
 def build_prompt(task: dict, session_id: str, branch: str, cmds: list[str]) -> str:
@@ -377,20 +489,15 @@ def work_once(dry_run: bool = False) -> int:
     log_dir = STATE_DIR / stamp
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Claim. The runner is the single writer for this agent (lock below), so a
-    # read-back is enough to catch a concurrent claim by another tool.
-    post(f"/api/nodes/{q(task.id)}/update", {
-        "properties": {"status": "in_progress", "claimed_by": AGENT, "claim_session": session_id,
-                       "claimed_at": now()},
-        "agent": AGENT, "session": session_id, "reason": "graph runner claimed task",
-    })
-    back = get(f"/api/nodes/{q(task.id)}")
-    if (back.get("node", back).get("properties") or {}).get("claim_session") != session_id:
-        print(f"claim on {task.id} lost to another writer; stopping")
+    # Reserve. The runner is the single writer for this agent on this machine
+    # (lock below); the revision fence also covers other writers.
+    reserved = reserve(task, session_id)
+    if reserved is None:
         return 1
     wt = worktree_path(slug)
     receipt: dict = {"session": session_id, "branch": branch, "base_ref": base, "worktree": str(wt),
-                     "logs": str(log_dir), "started_at": now()}
+                     "logs": str(log_dir), "reserved_revision": reserved, "claimed_at": now(),
+                     "worker_started": False}
     status, blocker = "blocked", ""
     try:
         post("/api/session/start", {
@@ -404,6 +511,15 @@ def work_once(dry_run: bool = False) -> int:
             raise RuntimeError(f"worktree path already exists: {wt}")
         git("worktree", "add", "-b", branch, str(wt), base_sha)
         receipt["base_sha"] = base_sha
+
+        # Worker start is recorded apart from the claim, so a run that dies
+        # before or after this point reads differently on the task.
+        receipt["worker_started_at"] = now()
+        receipt["worker_started"] = True
+        post(f"/api/nodes/{q(task.id)}/update", {
+            "properties": {"worker_started_at": receipt["worker_started_at"]},
+            "agent": AGENT, "session": session_id, "reason": "graph runner started the worker",
+        })
 
         env = dict(os.environ, CLAUDE_GRAPH_RUNNER="1", IG_SESSION_ID=session_id, IG_TASK_ID=task.id,
                    IG_RUNNER_AGENT=AGENT)
@@ -439,7 +555,8 @@ def work_once(dry_run: bool = False) -> int:
         else:
             status = "in_review"
     except (RuntimeError, GraphError, OSError) as e:
-        blocker = f"runner error: {e}"[:500]
+        where = "" if receipt["worker_started"] else "worker never started: "
+        blocker = f"runner error: {where}{e}"[:500]
 
     receipt["finished_at"] = now()
     summary = str((receipt.get("claude_outcome") or {}).get("summary", ""))[:1000]
@@ -515,6 +632,7 @@ def main(argv: list[str] | None = None) -> int:
             ap.error("publish needs a task id")
         return publish(a.task_id)
     if a.command == "list":
+        reconcile_dead_runs(dry_run=True)
         return work_once(dry_run=True)
 
     if not ENABLE_FILE.exists() and not a.force:
@@ -522,15 +640,16 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     STATE_DIR.mkdir(parents=True, exist_ok=True)
     lock = STATE_DIR / "lock"
-    stale_after = TIMEOUT_S + ACCEPT_TIMEOUT_S + 600
-    if lock.exists() and time.time() - lock.stat().st_mtime > stale_after:
-        lock.rmdir()  # a run that died without cleaning up; its task stays in_progress for review
+    if lock.exists() and time.time() - lock.stat().st_mtime > STALE_AFTER_S:
+        lock.rmdir()  # a run that died without cleaning up; its task is reconciled below
     try:
         lock.mkdir()
     except FileExistsError:
         print(f"another run holds {lock}; stopping")
         return 0
     try:
+        # A restart never repeats a dead run's work: its task goes to blocked.
+        reconcile_dead_runs()
         return work_once()
     finally:
         lock.rmdir()

@@ -1014,3 +1014,86 @@ async fn test_api_full_agent_lifecycle() {
         "Closed session should not appear in active_sessions"
     );
 }
+
+#[tokio::test]
+async fn test_api_update_node_revision_fence() {
+    let (port, client) = start_test_server().await;
+    let base = format!("http://127.0.0.1:{}", port);
+
+    let resp = client
+        .post(format!("{}/api/session/start", base))
+        .json(&serde_json::json!({"session_id": "fence-session-001", "agent": "test-agent", "seam_id": "seam:fence-seam"}))
+        .send()
+        .await
+        .expect("Failed to send request");
+    assert_eq!(resp.status(), 200);
+
+    let read = |c: reqwest::Client| {
+        let url = format!("{}/api/nodes/fence-session-001", base);
+        async move {
+            let v: serde_json::Value = c.get(url).send().await.unwrap().json().await.unwrap();
+            v["updated_at"].as_str().unwrap().to_string()
+        }
+    };
+    let rev = read(client.clone()).await;
+    let update = format!("{}/api/nodes/fence-session-001/update", base);
+
+    // A fenced update at the current revision applies.
+    let resp = client
+        .post(&update)
+        .json(&serde_json::json!({
+            "properties": {"claimed_by": "runner-a"},
+            "agent": "runner-a",
+            "expected_updated_at": rev,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let moved = read(client.clone()).await;
+    assert_ne!(moved, rev, "a write must move the revision");
+
+    // A second writer still holding the old revision is refused and changes nothing.
+    let resp = client
+        .post(&update)
+        .json(&serde_json::json!({
+            "properties": {"claimed_by": "runner-b"},
+            "agent": "runner-b",
+            "expected_updated_at": rev,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 409);
+    let v: serde_json::Value = client
+        .get(format!("{}/api/nodes/fence-session-001", base))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["properties"]["claimed_by"], "runner-a");
+    assert_eq!(v["updated_at"].as_str().unwrap(), moved);
+
+    // A malformed fence is a client error, not a silent unfenced write.
+    let resp = client
+        .post(&update)
+        .json(&serde_json::json!({
+            "properties": {"claimed_by": "runner-c"},
+            "expected_updated_at": "yesterday",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+
+    // Without a fence the update behaves as before.
+    let resp = client
+        .post(&update)
+        .json(&serde_json::json!({"properties": {"note": "unfenced"}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+}

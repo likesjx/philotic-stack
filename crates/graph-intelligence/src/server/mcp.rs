@@ -198,7 +198,10 @@ fn tool_definitions() -> serde_json::Value {
                     "properties": {
                         "id": { "type": "string", "description": "Node ID to update" },
                         "properties": { "type": "object", "description": "Properties to merge/update" },
-                        "reason": { "type": "string", "description": "Why this update is being made" }
+                        "reason": { "type": "string", "description": "Why this update is being made" },
+                        "agent": { "type": "string", "description": "Optional: who is writing, recorded on the mutation" },
+                        "session": { "type": "string", "description": "Optional: the writer's session id, recorded on the mutation" },
+                        "expected_updated_at": { "type": "string", "description": "Optional revision fence (RFC 3339): apply only if the node's updated_at still equals this" }
                     },
                     "required": ["id", "properties", "reason"]
                 }
@@ -1263,6 +1266,14 @@ async fn tool_graph_update_node(
         .get("reason")
         .and_then(|v| v.as_str())
         .ok_or_else(|| mcp_err("Missing required parameter: reason"))?;
+    let agent = args
+        .get("agent")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    let session = args
+        .get("session")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
 
     let engine = state.engine.lock().await;
 
@@ -1270,6 +1281,20 @@ async fn tool_graph_update_node(
         .get_node(id)
         .map_err(|e| mcp_err(&e.to_string()))?
         .ok_or_else(|| mcp_err(&format!("Node not found: {}", id)))?;
+
+    if let Some(expected) = args.get("expected_updated_at").and_then(|v| v.as_str()) {
+        let want = chrono::DateTime::parse_from_rfc3339(expected)
+            .map_err(|e| mcp_err(&format!("expected_updated_at is not RFC 3339: {}", e)))?
+            .with_timezone(&chrono::Utc);
+        if want != node.updated_at {
+            return Err(mcp_err(&format!(
+                "revision conflict on '{}': expected updated_at {}, current {}",
+                id,
+                want.to_rfc3339(),
+                node.updated_at.to_rfc3339()
+            )));
+        }
+    }
 
     // Merge properties
     if let serde_json::Value::Object(ref mut existing) = node.properties {
@@ -1287,8 +1312,8 @@ async fn tool_graph_update_node(
     let mutation = Mutation {
         id: uuid::Uuid::new_v4().to_string(),
         timestamp: chrono::Utc::now(),
-        agent: None,
-        session: None,
+        agent,
+        session,
         action: "update_properties".to_string(),
         target_node: Some(id.to_string()),
         from_value: None,

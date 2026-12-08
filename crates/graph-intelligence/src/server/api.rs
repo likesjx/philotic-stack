@@ -51,6 +51,11 @@ pub struct UpdateNodeBody {
     pub agent: Option<String>,
     pub session: Option<String>,
     pub reason: Option<String>,
+    /// Optional revision fence. When set, the update applies only if the
+    /// node's `updated_at` still equals this value; otherwise the server
+    /// answers 409 and changes nothing. Lets a runner reserve exactly the
+    /// task revision it selected.
+    pub expected_updated_at: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -954,6 +959,12 @@ async fn update_node(
         .map_err(internal_error)?
         .ok_or_else(|| not_found(&format!("Node '{}' not found", id)))?;
 
+    // Revision fence: checked while holding the engine lock, so no other
+    // write through this server can land between the check and the upsert.
+    if let Some(expected) = body.expected_updated_at.as_deref() {
+        check_revision(&node, expected)?;
+    }
+
     // Merge properties
     if let (serde_json::Value::Object(existing), serde_json::Value::Object(updates)) =
         (&mut node.properties, &body.properties)
@@ -1717,6 +1728,35 @@ fn internal_error(err: anyhow::Error) -> (StatusCode, Json<ErrorResponse>) {
             error: err.to_string(),
         }),
     )
+}
+
+/// Compare a caller's expected revision with the node's current `updated_at`.
+/// Returns 400 for an unparseable value and 409 when the node has moved on.
+fn check_revision(node: &Node, expected: &str) -> Result<(), (StatusCode, Json<ErrorResponse>)> {
+    let want = chrono::DateTime::parse_from_rfc3339(expected)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(ErrorResponse {
+                    error: format!("expected_updated_at is not RFC 3339: {}", e),
+                }),
+            )
+        })?;
+    if want != node.updated_at {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(ErrorResponse {
+                error: format!(
+                    "revision conflict on '{}': expected updated_at {}, current {}",
+                    node.id,
+                    want.to_rfc3339(),
+                    node.updated_at.to_rfc3339()
+                ),
+            }),
+        ));
+    }
+    Ok(())
 }
 
 fn not_found(msg: &str) -> (StatusCode, Json<ErrorResponse>) {
