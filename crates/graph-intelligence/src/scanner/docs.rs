@@ -7,7 +7,9 @@ use regex::Regex;
 use serde::Deserialize;
 use walkdir::WalkDir;
 
-use crate::engine::GraphEngine;
+use std::collections::HashSet;
+
+use crate::engine::{GraphEngine, SCAN_EDGE_ORIGIN};
 use crate::schema::*;
 
 /// Frontmatter fields we try to extract from markdown docs.
@@ -37,8 +39,11 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
     let mut count = 0;
 
     let existing_doc_nodes = existing_doc_node_map(engine)?;
+    // Ids of ledger nodes this scan found a source for; anything file-backed
+    // and not seen is flagged source_missing at the end instead of deleted.
+    let mut seen: HashSet<String> = HashSet::new();
 
-    // Clear stale doc nodes before rescan (prevents ghosts from renamed/deleted files)
+    // Rebuild reference docs from disk; ledger nodes are upserted, never cleared.
     engine.clear_scanned_doc_nodes()?;
 
     // Collect all .md files from multiple scan roots
@@ -182,18 +187,22 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
             embedding_hash: None,
             updated_at: now,
         })?;
+        seen.insert(node_id.clone());
         count += 1;
 
         if let Some(domain) = frontmatter.domain.as_deref() {
             let domain_id = format!("domain:{}", domain);
             if engine.get_node(&domain_id)?.is_some() {
-                engine.upsert_edge(&Edge {
-                    source_id: domain_id,
-                    target_id: node_id.clone(),
-                    relation: EdgeRelation::Governs,
-                    properties: serde_json::json!({"source": "proposal_frontmatter"}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: domain_id,
+                        target_id: node_id.clone(),
+                        relation: EdgeRelation::Governs,
+                        properties: serde_json::json!({"source": "proposal_frontmatter"}),
+                        worktree: String::new(),
+                    },
+                )?;
             } else {
                 eprintln!(
                     "[scan] Proposal {} references unknown domain '{}'. Add it to DOMAIN_MAP.md before treating it as canonical.",
@@ -206,13 +215,16 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
         if let Some(refs) = &frontmatter.related_docs {
             for related in refs {
                 let target_id = format!("doc:{}", slugify(&related.replace(".md", "")));
-                engine.upsert_edge(&Edge {
-                    source_id: node_id.clone(),
-                    target_id,
-                    relation: EdgeRelation::References,
-                    properties: serde_json::json!({}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: node_id.clone(),
+                        target_id,
+                        relation: EdgeRelation::References,
+                        properties: serde_json::json!({}),
+                        worktree: String::new(),
+                    },
+                )?;
             }
         }
 
@@ -220,13 +232,16 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
         if let Some(impls) = &frontmatter.implements {
             for imp in impls {
                 let target_id = format!("seam:{}", imp);
-                engine.upsert_edge(&Edge {
-                    source_id: node_id.clone(),
-                    target_id,
-                    relation: EdgeRelation::Implements,
-                    properties: serde_json::json!({}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: node_id.clone(),
+                        target_id,
+                        relation: EdgeRelation::Implements,
+                        properties: serde_json::json!({}),
+                        worktree: String::new(),
+                    },
+                )?;
             }
         }
 
@@ -252,13 +267,16 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
                         updated_at: now,
                     })?;
                 }
-                engine.upsert_edge(&Edge {
-                    source_id: node_id.clone(),
-                    target_id: slice_id,
-                    relation: EdgeRelation::ImplementedBy,
-                    properties: serde_json::json!({}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: node_id.clone(),
+                        target_id: slice_id,
+                        relation: EdgeRelation::ImplementedBy,
+                        properties: serde_json::json!({}),
+                        worktree: String::new(),
+                    },
+                )?;
             }
         }
 
@@ -285,13 +303,16 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
                         updated_at: now,
                     })?;
                 }
-                engine.upsert_edge(&Edge {
-                    source_id: node_id.clone(),
-                    target_id: seam_id,
-                    relation: EdgeRelation::AppliesTo,
-                    properties: serde_json::json!({}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: node_id.clone(),
+                        target_id: seam_id,
+                        relation: EdgeRelation::AppliesTo,
+                        properties: serde_json::json!({}),
+                        worktree: String::new(),
+                    },
+                )?;
             }
         }
 
@@ -299,40 +320,84 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
         if let Some(tasks) = &frontmatter.task_refs {
             for task_ref in tasks {
                 let task_id = format!("task:{}", slugify(&task_ref.replace(".md", "")));
-                engine.upsert_edge(&Edge {
-                    source_id: node_id.clone(),
-                    target_id: task_id,
-                    relation: EdgeRelation::References,
-                    properties: serde_json::json!({}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: node_id.clone(),
+                        target_id: task_id,
+                        relation: EdgeRelation::References,
+                        properties: serde_json::json!({}),
+                        worktree: String::new(),
+                    },
+                )?;
             }
         }
 
         // Create UsesSver edge if sver field is present
         if let Some(sver_ref) = &frontmatter.sver {
             let sver_target = format!("doc:{}", slugify(sver_ref));
-            engine.upsert_edge(&Edge {
-                source_id: node_id.clone(),
-                target_id: sver_target,
-                relation: EdgeRelation::UsesSver,
-                properties: serde_json::json!({}),
-                worktree: String::new(),
-            })?;
+            upsert_scan_edge(
+                engine,
+                Edge {
+                    source_id: node_id.clone(),
+                    target_id: sver_target,
+                    relation: EdgeRelation::UsesSver,
+                    properties: serde_json::json!({}),
+                    worktree: String::new(),
+                },
+            )?;
         }
 
         // If this is the SEAM_REGISTRY, parse seam table rows
         if file_name == "SEAM_REGISTRY" {
-            parse_seam_registry(&body, engine)?;
+            parse_seam_registry(&body, engine, &mut seen)?;
         }
 
         // If this is task.md, parse task items
         if file_name == "task" {
-            parse_task_items(&body, engine)?;
+            parse_task_items(&body, engine, &mut seen)?;
         }
     }
 
+    let (marked, cleared) = engine.mark_ledger_sources(&seen, now)?;
+    if marked > 0 || cleared > 0 {
+        eprintln!(
+            "[scan] ledger sources: {} newly missing (kept, flagged source_missing), {} found again",
+            marked, cleared
+        );
+    }
+
     Ok(count)
+}
+
+/// Upsert an edge derived from a doc file, tagged `origin: scan` so the next
+/// rescan can replace it without touching edges that agents wrote.
+fn upsert_scan_edge(engine: &GraphEngine, mut edge: Edge) -> Result<()> {
+    if let Some(props) = edge.properties.as_object_mut() {
+        props.insert("origin".into(), serde_json::json!(SCAN_EDGE_ORIGIN));
+    } else {
+        edge.properties = serde_json::json!({ "origin": SCAN_EDGE_ORIGIN });
+    }
+    engine.upsert_edge(&edge)
+}
+
+/// Merge freshly parsed fields onto the stored node's properties: parsed keys
+/// win, every other key (status, owner, notes written by agents) is kept.
+fn merge_parsed_properties(
+    engine: &GraphEngine,
+    id: &str,
+    parsed: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let mut merged = engine
+        .get_node(id)?
+        .and_then(|n| n.properties.as_object().cloned())
+        .unwrap_or_default();
+    if let Some(parsed) = parsed.as_object() {
+        for (key, value) in parsed {
+            merged.insert(key.clone(), value.clone());
+        }
+    }
+    Ok(serde_json::Value::Object(merged))
 }
 
 fn existing_doc_node_map(engine: &GraphEngine) -> Result<std::collections::HashMap<String, Node>> {
@@ -414,7 +479,7 @@ fn parse_frontmatter(content: &str) -> (DocFrontmatter, String) {
 }
 
 /// Parse the seam registry markdown table to create Seam nodes.
-fn parse_seam_registry(body: &str, engine: &GraphEngine) -> Result<()> {
+fn parse_seam_registry(body: &str, engine: &GraphEngine, seen: &mut HashSet<String>) -> Result<()> {
     let now = Utc::now();
 
     // Regex to extract [Name.md](path) or just Name.md
@@ -438,14 +503,19 @@ fn parse_seam_registry(body: &str, engine: &GraphEngine) -> Result<()> {
             }
 
             let node_id = format!("seam:{}", seam_id);
+            let properties = merge_parsed_properties(
+                engine,
+                &node_id,
+                serde_json::json!({
+                    "domain": domain,
+                    "proposal_ref": proposal_ref,
+                }),
+            )?;
             engine.upsert_node(&Node {
                 id: node_id.clone(),
                 kind: NodeKind::Seam,
                 name: seam_id.to_string(),
-                properties: serde_json::json!({
-                    "domain": domain,
-                    "proposal_ref": proposal_ref,
-                }),
+                properties,
                 file_path: Some("docs/architecture/SEAM_REGISTRY.md".into()),
                 worktree: String::new(),
                 created_at: now,
@@ -456,6 +526,7 @@ fn parse_seam_registry(body: &str, engine: &GraphEngine) -> Result<()> {
                 embedding_hash: None,
                 updated_at: now,
             })?;
+            seen.insert(node_id.clone());
 
             // Create edge to proposal if proposal_ref contains a markdown link
             if !proposal_ref.is_empty() {
@@ -467,26 +538,32 @@ fn parse_seam_registry(body: &str, engine: &GraphEngine) -> Result<()> {
                 };
                 let proposal_slug = slugify(&proposal_id.replace(".md", ""));
                 let proposal_node_id = format!("doc:{}", proposal_slug);
-                engine.upsert_edge(&Edge {
-                    source_id: node_id.clone(),
-                    target_id: proposal_node_id,
-                    relation: EdgeRelation::References,
-                    properties: serde_json::json!({"ref_type": "proposal"}),
-                    worktree: String::new(),
-                })?;
+                upsert_scan_edge(
+                    engine,
+                    Edge {
+                        source_id: node_id.clone(),
+                        target_id: proposal_node_id,
+                        relation: EdgeRelation::References,
+                        properties: serde_json::json!({"ref_type": "proposal"}),
+                        worktree: String::new(),
+                    },
+                )?;
             }
 
             // Link seam to a known domain node if the domain exists in DOMAIN_MAP.
             if !domain.is_empty() {
                 let domain_id = format!("domain:{}", domain);
                 if engine.get_node(&domain_id)?.is_some() {
-                    engine.upsert_edge(&Edge {
-                        source_id: domain_id,
-                        target_id: node_id.clone(),
-                        relation: EdgeRelation::Contains,
-                        properties: serde_json::json!({"source": "seam_registry"}),
-                        worktree: String::new(),
-                    })?;
+                    upsert_scan_edge(
+                        engine,
+                        Edge {
+                            source_id: domain_id,
+                            target_id: node_id.clone(),
+                            relation: EdgeRelation::Contains,
+                            properties: serde_json::json!({"source": "seam_registry"}),
+                            worktree: String::new(),
+                        },
+                    )?;
                 } else {
                     eprintln!(
                         "[scan] Seam {} references unknown domain '{}'. Add the domain to DOMAIN_MAP.md first.",
@@ -607,7 +684,7 @@ fn parse_domain_map(body: &str, engine: &GraphEngine) -> Result<()> {
 }
 
 /// Parse task.md to create task nodes from bulleted/numbered items.
-fn parse_task_items(body: &str, engine: &GraphEngine) -> Result<()> {
+fn parse_task_items(body: &str, engine: &GraphEngine, seen: &mut HashSet<String>) -> Result<()> {
     let now = Utc::now();
     let mut current_section = String::new();
     let mut task_idx = 0;
@@ -644,14 +721,20 @@ fn parse_task_items(body: &str, engine: &GraphEngine) -> Result<()> {
                 .trim();
 
             let task_id = format!("task:task-md-{}", task_idx);
+            let properties = merge_parsed_properties(
+                engine,
+                &task_id,
+                serde_json::json!({
+                    "section": current_section,
+                    "done": done,
+                }),
+            )?;
+            seen.insert(task_id.clone());
             engine.upsert_node(&Node {
                 id: task_id,
                 kind: NodeKind::Task,
                 name: task_text.to_string(),
-                properties: serde_json::json!({
-                    "section": current_section,
-                    "done": done,
-                }),
+                properties,
                 file_path: Some("docs/task.md".into()),
                 worktree: String::new(),
                 created_at: now,

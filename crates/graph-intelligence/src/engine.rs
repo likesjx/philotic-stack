@@ -3,6 +3,32 @@ use rusqlite::{params, Connection, Transaction};
 use tracing::warn;
 
 use crate::schema::*;
+use chrono::{DateTime, Utc};
+
+/// Ledger node kinds: graph-owned work state (who owns what, its status, the
+/// decisions behind it). Scans upsert these and never delete them; a ledger
+/// node whose source file is gone is flagged `source_missing` instead.
+pub const LEDGER_KINDS: &[NodeKind] = &[
+    NodeKind::Proposal,
+    NodeKind::Seam,
+    NodeKind::Task,
+    NodeKind::Decision,
+    NodeKind::Session,
+    NodeKind::Workstream,
+    NodeKind::Agent,
+];
+
+/// `origin` property the doc scanner puts on the edges it derives from
+/// frontmatter, so a rescan can tell them from edges agents wrote.
+pub const SCAN_EDGE_ORIGIN: &str = "scan";
+
+fn ledger_kinds_sql() -> String {
+    LEDGER_KINDS
+        .iter()
+        .map(|k| format!("'{}'", k.as_str()))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 /// One stored embedding, snapshotted before a destructive rescan.
 pub struct EmbeddingSnapshotRow {
@@ -763,15 +789,32 @@ impl GraphEngine {
         Ok(restored)
     }
 
+    /// Clear code-scan output for a worktree before it is rebuilt.
+    ///
+    /// Ledger nodes (see [`LEDGER_KINDS`]) are never deleted here, even when a
+    /// caller tagged them with the scanned worktree, and neither are edges that
+    /// touch one: the ledger is graph-owned state a rescan cannot recreate.
     pub fn clear_worktree(&self, worktree: &str) -> Result<()> {
+        let ledger = ledger_kinds_sql();
+        let ledger_ids = format!("SELECT id FROM nodes WHERE kind IN ({ledger})");
         self.conn.execute(
-            "DELETE FROM snippets WHERE node_id IN (SELECT id FROM nodes WHERE worktree = ?1)",
+            &format!(
+                "DELETE FROM snippets WHERE node_id IN \
+                 (SELECT id FROM nodes WHERE worktree = ?1 AND kind NOT IN ({ledger}))"
+            ),
             params![worktree],
         )?;
-        self.conn
-            .execute("DELETE FROM edges WHERE worktree = ?1", params![worktree])?;
-        self.conn
-            .execute("DELETE FROM nodes WHERE worktree = ?1", params![worktree])?;
+        self.conn.execute(
+            &format!(
+                "DELETE FROM edges WHERE worktree = ?1 \
+                 AND source_id NOT IN ({ledger_ids}) AND target_id NOT IN ({ledger_ids})"
+            ),
+            params![worktree],
+        )?;
+        self.conn.execute(
+            &format!("DELETE FROM nodes WHERE worktree = ?1 AND kind NOT IN ({ledger})"),
+            params![worktree],
+        )?;
         Ok(())
     }
 
@@ -791,46 +834,123 @@ impl GraphEngine {
         Ok(())
     }
 
-    /// Clear all scanner-created doc nodes (worktree='', doc-like kinds).
-    /// Called before doc rescan to prevent ghost nodes from renamed/deleted files.
-    /// Preserves agent-created nodes (decisions, sessions, workstreams, test runs).
+    /// Prepare for a doc rescan.
     ///
-    /// Only nodes materialized FROM a file are cleared. A doc-kind node with no
-    /// `file_path` was authored directly in the graph (`graph_create_node`) and is
-    /// not reproducible from disk — the rebuild loop is driven by the on-disk
-    /// `md_files` list, so deleting it here would destroy it permanently and
-    /// silently on the next scan. The graph is the source of truth for such nodes.
+    /// Reference doc kinds (domain, document, skill, sver) are rebuilt from
+    /// disk: their file-backed nodes are cleared so renamed or deleted files do
+    /// not linger as ghosts.
+    ///
+    /// Ledger kinds (proposal, seam, task, plus the graph-only decision,
+    /// session, workstream and agent) are never deleted. The scan upserts them,
+    /// so status, owners, notes and `created_at` written by agents survive, and
+    /// [`GraphEngine::mark_ledger_sources`] flags the ones whose file is gone.
+    ///
+    /// A node with no `file_path` was authored directly in the graph and is not
+    /// reproducible from disk, so it is never touched here either.
     pub fn clear_scanned_doc_nodes(&self) -> Result<()> {
-        let doc_kinds = "'proposal','domain','seam','task','document','skill','sver'";
-        // File-backed doc nodes only; see the doc comment above.
-        let scanned_doc_nodes = format!(
-            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({doc_kinds}) \
+        let rebuilt_kinds = "'domain','document','skill','sver'";
+        let ledger = ledger_kinds_sql();
+        let rebuilt_nodes = format!(
+            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({rebuilt_kinds}) \
              AND file_path IS NOT NULL AND file_path != ''"
         );
-        // Preserve links owned by every graph-authored node kind, including
-        // decisions, sessions and workstreams. These links cannot be rebuilt
-        // from a scanned document even when their target is file-backed.
-        let authored_nodes = "SELECT id FROM nodes WHERE worktree = '' \
-             AND (file_path IS NULL OR file_path = '')";
-        // Scanner-derived edges originate from a doc file's frontmatter and are
-        // recreated by the rebuild. Edges whose SOURCE is a graph-authored node
-        // are not declared in any file, so nothing would recreate them.
+        let file_backed_ledger = format!(
+            "SELECT id FROM nodes WHERE worktree = '' AND kind IN ({ledger}) \
+             AND file_path IS NOT NULL AND file_path != ''"
+        );
+        // Edges whose source is graph-authored (no file) or a ledger node are
+        // not rebuilt from a reference doc, so only edges that a rebuilt doc
+        // node owns are cleared with it.
+        let kept_sources = format!(
+            "SELECT id FROM nodes WHERE (worktree = '' AND (file_path IS NULL OR file_path = '')) \
+             OR kind IN ({ledger})"
+        );
         self.conn.execute(
             &format!(
-                "DELETE FROM edges WHERE (source_id IN ({scanned_doc_nodes}) \
-                 OR target_id IN ({scanned_doc_nodes})) \
-                 AND source_id NOT IN ({authored_nodes})"
+                "DELETE FROM edges WHERE (source_id IN ({rebuilt_nodes}) \
+                 OR target_id IN ({rebuilt_nodes})) \
+                 AND source_id NOT IN ({kept_sources})"
+            ),
+            [],
+        )?;
+        // Scanner edges on ledger nodes carry origin=scan and are recreated from
+        // frontmatter, so dropping them lets a removed reference disappear.
+        // Every other edge on a ledger node was written by an agent and stays.
+        self.conn.execute(
+            &format!(
+                "DELETE FROM edges WHERE (source_id IN ({file_backed_ledger}) \
+                 OR target_id IN ({file_backed_ledger})) \
+                 AND json_extract(properties, '$.origin') = '{SCAN_EDGE_ORIGIN}'"
             ),
             [],
         )?;
         self.conn.execute(
             &format!(
-                "DELETE FROM nodes WHERE worktree = '' AND kind IN ({doc_kinds}) \
+                "DELETE FROM nodes WHERE worktree = '' AND kind IN ({rebuilt_kinds}) \
                  AND file_path IS NOT NULL AND file_path != ''"
             ),
             [],
         )?;
         Ok(())
+    }
+
+    /// After a doc scan, flag file-backed proposal, seam and task nodes whose
+    /// source the scan did not see (`source_missing`, `source_missing_since`)
+    /// instead of deleting them, and clear the flag from ones seen again.
+    /// Returns (newly marked, cleared).
+    pub fn mark_ledger_sources(
+        &self,
+        seen: &std::collections::HashSet<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(usize, usize)> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, properties FROM nodes WHERE worktree = '' \
+             AND kind IN ('proposal','seam','task') \
+             AND file_path IS NOT NULL AND file_path != ''",
+        )?;
+        let rows: Vec<(String, String)> = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<std::result::Result<_, _>>()?;
+        drop(stmt);
+
+        let (mut marked, mut cleared) = (0, 0);
+        for (id, raw) in rows {
+            let mut props: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&raw).unwrap_or_default();
+            let flagged = props
+                .get("source_missing")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let changed = if seen.contains(&id) {
+                let had = props.remove("source_missing").is_some();
+                let had_since = props.remove("source_missing_since").is_some();
+                if had || had_since {
+                    cleared += 1;
+                }
+                had || had_since
+            } else if !flagged {
+                props.insert("source_missing".into(), serde_json::Value::Bool(true));
+                props
+                    .entry("source_missing_since")
+                    .or_insert_with(|| serde_json::Value::String(now.to_rfc3339()));
+                marked += 1;
+                true
+            } else {
+                false
+            };
+            if changed {
+                self.conn.execute(
+                    "UPDATE nodes SET properties = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![
+                        id,
+                        serde_json::Value::Object(props).to_string(),
+                        now.to_rfc3339()
+                    ],
+                )?;
+                self.sync_node_fts(&id);
+            }
+        }
+        Ok((marked, cleared))
     }
 
     pub fn transaction<F, T>(&mut self, f: F) -> Result<T>

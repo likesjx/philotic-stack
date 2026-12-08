@@ -364,3 +364,279 @@ fn test_reference_placeholders_preserve_existing_graph_properties() {
         }
     }
 }
+
+// ── Ledger nodes survive scans (upsert-only) ──
+
+fn write_task_doc(root: &std::path::Path, name: &str, status: &str, related: Option<&str>) {
+    let related = related
+        .map(|r| format!("related_docs:\n- {r}\n"))
+        .unwrap_or_default();
+    std::fs::write(
+        root.join(format!("docs/{name}.md")),
+        format!("---\ntitle: {name}\ndoc_type: task\nstatus: {status}\n{related}---\n# {name}\n"),
+    )
+    .unwrap();
+}
+
+fn ledger_fixture() -> tempfile::TempDir {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("docs")).unwrap();
+    write_task_doc(root.path(), "alpha-task", "open", Some("reference-note.md"));
+    write_task_doc(root.path(), "beta-task", "open", None);
+    std::fs::write(
+        root.path().join("docs/reference-note.md"),
+        "---\ntitle: Reference note\ndoc_type: reference\n---\n# Note\n",
+    )
+    .unwrap();
+    root
+}
+
+fn scan(root: &std::path::Path, engine: &GraphEngine) {
+    graph_intelligence::scanner::docs::scan_docs(root, engine).unwrap();
+}
+
+/// Agent-written properties on a file-backed task, and its created_at, must
+/// survive every rescan; fields the file declares still follow the file.
+#[test]
+fn test_agent_properties_on_file_backed_task_survive_rescan() {
+    let root = ledger_fixture();
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    let mut task = engine.get_node("task:alpha-task").unwrap().unwrap();
+    let created_at = task.created_at;
+    let props = task.properties.as_object_mut().unwrap();
+    props.insert("owner".into(), serde_json::json!("agent:rowan"));
+    props.insert(
+        "notes".into(),
+        serde_json::json!("Blocked on the lease answer"),
+    );
+    props.insert("approver".into(), serde_json::json!("Jared"));
+    engine.upsert_node(&task).unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    write_task_doc(
+        root.path(),
+        "alpha-task",
+        "in_review",
+        Some("reference-note.md"),
+    );
+    for _ in 0..2 {
+        scan(root.path(), &engine);
+    }
+
+    let task = engine.get_node("task:alpha-task").unwrap().unwrap();
+    assert_eq!(task.properties["owner"], "agent:rowan");
+    assert_eq!(task.properties["notes"], "Blocked on the lease answer");
+    assert_eq!(task.properties["approver"], "Jared");
+    assert_eq!(
+        task.properties["status"], "in_review",
+        "a field the file declares still follows the file"
+    );
+    assert_eq!(
+        task.created_at, created_at,
+        "rescans must not recreate the node"
+    );
+    assert!(task.properties.get("source_missing").is_none());
+}
+
+/// A ledger node whose file is deleted is flagged, not deleted, and the flag
+/// clears when the file comes back.
+#[test]
+fn test_deleted_source_marks_ledger_node_instead_of_deleting() {
+    let root = ledger_fixture();
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    let mut task = engine.get_node("task:beta-task").unwrap().unwrap();
+    task.properties
+        .as_object_mut()
+        .unwrap()
+        .insert("owner".into(), serde_json::json!("priti"));
+    engine.upsert_node(&task).unwrap();
+
+    std::fs::remove_file(root.path().join("docs/beta-task.md")).unwrap();
+    scan(root.path(), &engine);
+    let missing = engine
+        .get_node("task:beta-task")
+        .unwrap()
+        .expect("a ledger node must survive its source file being deleted");
+    assert_eq!(missing.properties["source_missing"], true);
+    let since = missing.properties["source_missing_since"].clone();
+    assert!(since.is_string());
+    assert_eq!(missing.properties["owner"], "priti");
+
+    // A second scan keeps the original since-timestamp.
+    scan(root.path(), &engine);
+    let still = engine.get_node("task:beta-task").unwrap().unwrap();
+    assert_eq!(still.properties["source_missing_since"], since);
+
+    // Reference docs keep clear-and-rebuild: a deleted reference doc goes away.
+    std::fs::remove_file(root.path().join("docs/reference-note.md")).unwrap();
+    scan(root.path(), &engine);
+    assert!(engine.get_node("doc:reference-note").unwrap().is_none());
+
+    write_task_doc(root.path(), "beta-task", "open", None);
+    scan(root.path(), &engine);
+    let back = engine.get_node("task:beta-task").unwrap().unwrap();
+    assert!(back.properties.get("source_missing").is_none());
+    assert!(back.properties.get("source_missing_since").is_none());
+    assert_eq!(back.properties["owner"], "priti");
+}
+
+/// Edges an agent writes between file-backed ledger nodes survive rescans,
+/// while scanner edges follow the frontmatter that declares them.
+#[test]
+fn test_authored_edges_survive_and_scan_edges_follow_frontmatter() {
+    let root = ledger_fixture();
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    let scan_edge = engine
+        .get_edges_from("task:alpha-task")
+        .unwrap()
+        .into_iter()
+        .find(|e| e.target_id == "doc:reference-note")
+        .expect("frontmatter related_docs edge");
+    assert_eq!(scan_edge.properties["origin"], "scan");
+
+    for (target, relation) in [
+        ("task:beta-task", EdgeRelation::Blocks),
+        ("doc:reference-note", EdgeRelation::DependsOn),
+    ] {
+        engine
+            .upsert_edge(&Edge {
+                source_id: "task:alpha-task".into(),
+                target_id: target.into(),
+                relation,
+                properties: serde_json::json!({"by": "agent:theo"}),
+                worktree: String::new(),
+            })
+            .unwrap();
+    }
+
+    // Drop the related_docs reference from the file and rescan twice.
+    write_task_doc(root.path(), "alpha-task", "open", None);
+    scan(root.path(), &engine);
+    scan(root.path(), &engine);
+
+    let edges = engine.get_edges_from("task:alpha-task").unwrap();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.target_id == "task:beta-task" && e.relation == EdgeRelation::Blocks),
+        "agent edge between two file-backed tasks must survive"
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::DependsOn),
+        "agent edge from a task to a rebuilt reference doc must survive"
+    );
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.target_id == "doc:reference-note" && e.relation == EdgeRelation::References),
+        "a scanner edge whose frontmatter line was removed must go"
+    );
+}
+
+/// task.md and SEAM_REGISTRY rows keep agent-written properties too.
+#[test]
+fn test_parsed_task_and_seam_rows_keep_agent_properties() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(root.path().join("docs/architecture")).unwrap();
+    std::fs::write(
+        root.path().join("docs/task.md"),
+        "# Now\n- [ ] Ship the fix\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.path().join("docs/architecture/SEAM_REGISTRY.md"),
+        "| Seam | Domain | Proposal | Task |\n| --- | --- | --- | --- |\n| `ledger-seam` | graph | X.md | t |\n",
+    )
+    .unwrap();
+    let engine = GraphEngine::open(":memory:").unwrap();
+    scan(root.path(), &engine);
+
+    for id in ["task:task-md-1", "seam:ledger-seam"] {
+        let mut node = engine.get_node(id).unwrap().unwrap();
+        node.properties
+            .as_object_mut()
+            .unwrap()
+            .insert("owner".into(), serde_json::json!("agent:felix"));
+        engine.upsert_node(&node).unwrap();
+    }
+    std::fs::write(
+        root.path().join("docs/task.md"),
+        "# Now\n- [x] Ship the fix\n",
+    )
+    .unwrap();
+    scan(root.path(), &engine);
+
+    let task = engine.get_node("task:task-md-1").unwrap().unwrap();
+    assert_eq!(task.properties["owner"], "agent:felix");
+    assert_eq!(
+        task.properties["done"], true,
+        "parsed fields still follow the file"
+    );
+    let seam = engine.get_node("seam:ledger-seam").unwrap().unwrap();
+    assert_eq!(seam.properties["owner"], "agent:felix");
+    assert_eq!(seam.properties["domain"], "graph");
+}
+
+/// clear_worktree still prunes code nodes, but never a ledger node or an
+/// edge that touches one, even when a caller tagged them with the worktree.
+#[test]
+fn test_clear_worktree_prunes_code_but_keeps_ledger_nodes() {
+    let engine = GraphEngine::open(":memory:").unwrap();
+    let now = chrono::Utc::now();
+    let node = |id: &str, kind: NodeKind| Node {
+        id: id.into(),
+        kind,
+        name: id.into(),
+        properties: serde_json::json!({}),
+        file_path: Some("x".into()),
+        worktree: "develop".into(),
+        created_at: now,
+        updated_at: now,
+        embedding: None,
+        embedding_model: None,
+        embedding_dims: None,
+        embedding_updated: None,
+        embedding_hash: None,
+    };
+    for (id, kind) in [
+        ("crate:demo", NodeKind::Crate),
+        ("fn:demo::run", NodeKind::Function),
+        ("task:tagged", NodeKind::Task),
+        ("decision:tagged", NodeKind::Decision),
+    ] {
+        engine.upsert_node(&node(id, kind)).unwrap();
+    }
+    for (s, t) in [
+        ("crate:demo", "fn:demo::run"),
+        ("task:tagged", "crate:demo"),
+        ("decision:tagged", "task:tagged"),
+    ] {
+        engine
+            .upsert_edge(&Edge {
+                source_id: s.into(),
+                target_id: t.into(),
+                relation: EdgeRelation::Contains,
+                properties: serde_json::json!({}),
+                worktree: "develop".into(),
+            })
+            .unwrap();
+    }
+
+    engine.clear_worktree("develop").unwrap();
+
+    assert!(engine.get_node("crate:demo").unwrap().is_none());
+    assert!(engine.get_node("fn:demo::run").unwrap().is_none());
+    assert!(engine.get_node("task:tagged").unwrap().is_some());
+    assert!(engine.get_node("decision:tagged").unwrap().is_some());
+    assert!(engine.get_edges_from("crate:demo").unwrap().is_empty());
+    assert_eq!(engine.get_edges_from("task:tagged").unwrap().len(), 1);
+    assert_eq!(engine.get_edges_from("decision:tagged").unwrap().len(), 1);
+}
