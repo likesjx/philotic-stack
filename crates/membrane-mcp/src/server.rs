@@ -195,7 +195,7 @@ pub fn build_router(state: SharedState) -> Router {
         )
         .route(
             "/.well-known/oauth-protected-resource/*suffix",
-            get(native_resource_metadata),
+            get(resource_metadata_for_path),
         )
         .route("/mcp", post(handle_mcp).get(handle_mcp_sse))
         .route("/health", get(handle_health))
@@ -208,6 +208,72 @@ fn native_oauth(state: &MembraneState) -> Option<native_memory::oauth::ResourceC
         .and_then(|p| native_memory::IngressConfig::load(p).ok())
         .and_then(|c| c.oauth)
 }
+/// RFC 9728 metadata URL for a resource: origin, the well-known prefix, then
+/// the resource path (`https://h/intelligraph/mcp` ->
+/// `https://h/.well-known/oauth-protected-resource/intelligraph/mcp`).
+pub(crate) fn oauth_metadata_url(resource: &str) -> Option<String> {
+    let (scheme, rest) = resource.split_once("://")?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    (scheme == "https" && !host.is_empty())
+        .then(|| format!("https://{host}/.well-known/oauth-protected-resource/{path}"))
+}
+
+/// The `oauth_resource` bindings of the provisioned endpoint, one per resource.
+async fn oauth_resource_bindings(
+    state: &MembraneState,
+) -> Vec<ansible_mesh_core::mcp_route::McpOAuthResource> {
+    let endpoint = state.endpoint_table.read().await;
+    let Some(config) = endpoint.config() else {
+        return vec![];
+    };
+    let mut bindings: Vec<ansible_mesh_core::mcp_route::McpOAuthResource> = Vec::new();
+    for tool in &config.tools {
+        if let McpAuthScheme::OAuthResource(binding) = config.effective_auth(tool) {
+            if binding.validate().is_ok() && !bindings.iter().any(|b| b == &binding) {
+                bindings.push(binding);
+            }
+        }
+    }
+    bindings
+}
+
+pub(crate) async fn resource_metadata_for_path(
+    State(state): State<SharedState>,
+    axum::extract::Path(suffix): axum::extract::Path<String>,
+) -> axum::response::Response {
+    let wanted = suffix.trim_start_matches('/');
+    let bindings = oauth_resource_bindings(&state).await;
+    let matching: Vec<_> = bindings
+        .iter()
+        .filter(|b| {
+            oauth_metadata_url(&b.resource).is_some_and(|url| {
+                url.ends_with(&format!("/.well-known/oauth-protected-resource/{wanted}"))
+            })
+        })
+        .collect();
+    if let Some(first) = matching.first() {
+        // One resource may carry several tools with different scopes, but
+        // never two issuers: disagreeing bindings publish nothing.
+        if matching.iter().any(|b| b.issuer != first.issuer) {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut scopes: Vec<&str> = matching.iter().map(|b| b.scope.as_str()).collect();
+        scopes.sort_unstable();
+        scopes.dedup();
+        return (
+            StatusCode::OK,
+            axum::Json(json!({
+                "resource": first.resource,
+                "authorization_servers": [first.issuer],
+                "scopes_supported": scopes,
+                "bearer_methods_supported": ["header"],
+            })),
+        )
+            .into_response();
+    }
+    native_resource_metadata(State(state)).await
+}
+
 async fn native_resource_metadata(State(state): State<SharedState>) -> axum::response::Response {
     match native_oauth(&state) {
         Some(c)=>(StatusCode::OK,axum::Json(json!({"resource":c.resource,"authorization_servers":[c.issuer],"scopes_supported":[native_memory::oauth::RECALL,native_memory::oauth::REMEMBER],"bearer_methods_supported":["header"]}))).into_response(),
@@ -420,6 +486,15 @@ pub(crate) async fn dispatch_rpc(
         _ => JsonRpcResponse::err(id, error_code::METHOD_NOT_FOUND, "method not found"),
     };
 
+    if let Some(metadata_url) = resp.oauth_challenge.take() {
+        let mut headers = HeaderMap::new();
+        if let Ok(value) =
+            HeaderValue::from_str(&format!("Bearer resource_metadata=\"{metadata_url}\""))
+        {
+            headers.insert("www-authenticate", value);
+        }
+        return (StatusCode::UNAUTHORIZED, headers, axum::Json(resp)).into_response();
+    }
     if resp
         .error
         .as_ref()
@@ -510,6 +585,7 @@ async fn runner_tool_descriptor(
     endpoint_id: &str,
     tool_name: &str,
     caller_id: &str,
+    oauth_token: Option<&str>,
 ) -> Option<philotic_client::RunnerToolDescriptor> {
     use philotic_client::{GuestIdentity, IpcRequest, IpcResponse, PhiloticClient};
     let socket = state.runner_tool_socket.as_deref()?;
@@ -530,6 +606,7 @@ async fn runner_tool_descriptor(
                 endpoint_id: endpoint_id.into(),
                 tool_name: tool_name.into(),
                 caller_id: caller_id.into(),
+                oauth_token: oauth_token.map(philotic_client::OAuthBearer::new),
             })
             .await
             .ok()?
@@ -586,6 +663,7 @@ async fn handle_tools_list(
                                 !is_runner_tool(tool)
                                     || caller.scopes.iter().any(|scope| scope == &tool.name)
                             }),
+                        McpAuthScheme::OAuthResource(_) => bearer.is_some() && is_runner_tool(tool),
                         McpAuthScheme::None => is_loopback,
                     }
                 }
@@ -619,6 +697,7 @@ async fn handle_tools_list(
                         .ok()
                     })
                     .is_some(),
+                McpAuthScheme::OAuthResource(_) => false,
                 McpAuthScheme::None => is_loopback,
             }
         })
@@ -626,6 +705,7 @@ async fn handle_tools_list(
 
     // Authenticate first, then ask the hotel for the endpoint-authorized live
     // definition. No names or schemas from an unavailable runner leak through.
+    let mut oauth_scopes: HashMap<String, String> = HashMap::new();
     if let Some(config) = endpoint_config {
         let mut projected = Vec::new();
         for mut tool in tools {
@@ -635,26 +715,37 @@ async fn handle_tools_list(
                 .find(|spec| spec.name == tool.name)
                 .unwrap();
             if is_runner_tool(spec) {
-                let McpAuthScheme::BearerToken { grants } = config.effective_auth(spec) else {
-                    continue;
-                };
-                let Some(caller) = extract_bearer(auth_header).and_then(|bearer| {
-                    verify_bearer_token(
-                        &tool.name,
-                        bearer,
-                        &grants,
-                        &state.vault_cache,
-                        state.vault.as_ref(),
-                    )
-                    .ok()
-                }) else {
-                    continue;
+                let (caller_id, oauth_token) = match config.effective_auth(spec) {
+                    McpAuthScheme::BearerToken { grants } => {
+                        let Some(caller) = extract_bearer(auth_header).and_then(|bearer| {
+                            verify_bearer_token(
+                                &tool.name,
+                                bearer,
+                                &grants,
+                                &state.vault_cache,
+                                state.vault.as_ref(),
+                            )
+                            .ok()
+                        }) else {
+                            continue;
+                        };
+                        (caller.token_id, None)
+                    }
+                    McpAuthScheme::OAuthResource(binding) => {
+                        let Some(bearer) = extract_bearer(auth_header) else {
+                            continue;
+                        };
+                        oauth_scopes.insert(tool.name.clone(), binding.scope.clone());
+                        (String::new(), Some(bearer))
+                    }
+                    McpAuthScheme::None => continue,
                 };
                 let Some(descriptor) = runner_tool_descriptor(
                     state,
                     &config.endpoint_id,
                     &tool.name,
-                    &caller.token_id,
+                    &caller_id,
+                    oauth_token,
                 )
                 .await
                 else {
@@ -668,6 +759,16 @@ async fn handle_tools_list(
         tools = projected;
     }
     let mut result = serde_json::to_value(ToolsListResult { tools }).unwrap();
+    if let Some(tools) = result["tools"].as_array_mut() {
+        for tool in tools {
+            if let Some(scope) = tool["name"]
+                .as_str()
+                .and_then(|name| oauth_scopes.get(name))
+            {
+                tool["securitySchemes"] = json!([{"type":"oauth2","scopes":[scope]}]);
+            }
+        }
+    }
     if oauth.is_some() {
         if let Some(tools) = result["tools"].as_array_mut() {
             for tool in tools {
@@ -849,7 +950,34 @@ async fn handle_tools_call(
             .config()
             .map(|cfg| cfg.effective_auth(&tool_spec))
             .unwrap_or(McpAuthScheme::None);
-        let caller = match if let Some(c) = &oauth {
+        let oauth_binding = match &auth_scheme {
+            McpAuthScheme::OAuthResource(binding) => Some(binding.clone()),
+            _ => None,
+        };
+        let oauth_refusal = |message: &str| {
+            let mut response =
+                JsonRpcResponse::err(id.clone(), error_code::PERMISSION_DENIED, message);
+            response.oauth_challenge = oauth_binding
+                .as_ref()
+                .and_then(|binding| oauth_metadata_url(&binding.resource));
+            response
+        };
+        // An oauth_resource tool is admitted by the hotel from the forwarded
+        // bearer. The membrane holds no introspection secret and attests
+        // nothing; its caller id stays empty and the hotel derives one.
+        let oauth_bearer = match &oauth_binding {
+            Some(_) => match extract_bearer(auth_header) {
+                Some(token) if is_runner_tool(&tool_spec) => Some(token.to_string()),
+                _ => return oauth_refusal("OAuth bearer required"),
+            },
+            None => None,
+        };
+        let caller = match if oauth_binding.is_some() {
+            Ok(crate::auth::CallerIdentity {
+                token_id: String::new(),
+                scopes: vec![],
+            })
+        } else if let Some(c) = &oauth {
             if !matches!(
                 tool_name.as_str(),
                 "native-memory.remember" | "native-memory.recall"
@@ -895,13 +1023,13 @@ async fn handle_tools_call(
             .config()
             .map(|config| config.endpoint_id.clone())
             .unwrap_or_default();
-        if oauth.is_some() && inbound.target_kind != "native_memory" {
+        if oauth.is_some() && oauth_binding.is_none() && inbound.target_kind != "native_memory" {
             return JsonRpcResponse::err(id, error_code::PERMISSION_DENIED, "native resource only");
         }
         drop(endpoint);
 
         let runner_tool_version = if is_runner_tool(&tool_spec) {
-            if !caller.scopes.iter().any(|scope| scope == tool_name) {
+            if oauth_binding.is_none() && !caller.scopes.iter().any(|scope| scope == tool_name) {
                 return JsonRpcResponse::err(
                     id,
                     error_code::PERMISSION_DENIED,
@@ -915,9 +1043,18 @@ async fn handle_tools_call(
                     "native runner requires preapproval",
                 );
             }
-            let Some(descriptor) =
-                runner_tool_descriptor(state, &endpoint_id, tool_name, &caller.token_id).await
+            let Some(descriptor) = runner_tool_descriptor(
+                state,
+                &endpoint_id,
+                tool_name,
+                &caller.token_id,
+                oauth_bearer.as_deref(),
+            )
+            .await
             else {
+                if oauth_binding.is_some() {
+                    return oauth_refusal("OAuth caller not admitted");
+                }
                 return JsonRpcResponse::err(
                     id,
                     error_code::TOOL_NOT_FOUND,
@@ -945,7 +1082,12 @@ async fn handle_tools_call(
         };
 
         let turn_id = Uuid::new_v4().to_string();
-        let session_id = format!("mcp-{}-{}", caller.token_id, &turn_id[..8]);
+        let session_caller = if oauth_binding.is_some() {
+            "oauth"
+        } else {
+            caller.token_id.as_str()
+        };
+        let session_id = format!("mcp-{}-{}", session_caller, &turn_id[..8]);
 
         info!(
             tool = tool_name,
@@ -1005,6 +1147,10 @@ async fn handle_tools_call(
             extra: serde_json::Map::new(),
         };
 
+        if let Some(token) = &oauth_bearer {
+            // Carried only to the hotel, which introspects it; never logged.
+            envelope.raw_transport["oauth_token"] = json!(token);
+        }
         let mut native_expectation = None;
         let mut native_permit = None;
         if inbound.target_kind == "native_memory" {

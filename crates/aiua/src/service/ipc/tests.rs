@@ -18162,6 +18162,7 @@ async fn synthetic_endpoint_status_request(server: &IpcServer) -> IpcResponse {
         &mut followups,
         server.operator_surface_tx.as_ref(),
         &server.resource_registry,
+        None,
     )
     .await
 }

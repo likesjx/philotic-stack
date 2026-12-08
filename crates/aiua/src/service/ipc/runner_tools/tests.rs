@@ -53,16 +53,34 @@ impl Fixture {
                 last_active_at: None,
             })
             .unwrap();
+        graph
+            .upsert_guest(&GuestRecord {
+                hotel_name: "fixture".into(),
+                guest_id: "ig-fixture".into(),
+                role: "intel-graph-runner".into(),
+                config_json: "{}".into(),
+                is_active: true,
+                active_pid: None,
+                last_active_at: None,
+            })
+            .unwrap();
         let now = unix_ts();
         graph.set_config_value("__mcp_endpoint__:fixture", &serde_json::json!({
             "endpoint_id":"fixture","owner_agent_id":"fixture-owner","port":19000,"updated_at":now,
             "tools":[{"name":"node-recall","description":"must be replaced","input_schema":{"type":"object"},
                 "inbound_transform":{"kind":"field_map","action":"life.view.node","target":{"kind":"runner_tool","runner_id":"life-fixture","tool_name":"life.view.node","version":1},"mappings":[]},
-                "outbound_transform":{"kind":"pass_through"},"auth":{"scheme":"bearer_token","grants":[{"token_id":"fixture-caller","vault_ref":"synthetic","scopes":["node-recall"],"expires_at":now+60}]}}],
-            "preapproval_rules":[{"action_pattern":"life.view.node","target":{"kind":"runner_tool","runner_id":"life-fixture","tool_name":"life.view.node","version":1},"approved_by_turn":"synthetic-fixture","approved_at":now,"expires_at":now+60}]
+                "outbound_transform":{"kind":"pass_through"},"auth":{"scheme":"bearer_token","grants":[{"token_id":"fixture-caller","vault_ref":"synthetic","scopes":["node-recall"],"expires_at":now+60}]}},
+                {"name":"ig.task.read","description":"must be replaced","input_schema":{"type":"object"},
+                "inbound_transform":{"kind":"field_map","action":"ig.task.read","target":{"kind":"runner_tool","runner_id":"ig-fixture","tool_name":"ig.task.read","version":1},"mappings":[]},
+                "outbound_transform":{"kind":"pass_through"},"auth":oauth_binding()}],
+            "preapproval_rules":[{"action_pattern":"life.view.node","target":{"kind":"runner_tool","runner_id":"life-fixture","tool_name":"life.view.node","version":1},"approved_by_turn":"synthetic-fixture","approved_at":now,"expires_at":now+60},
+                {"action_pattern":"ig.task.read","target":{"kind":"runner_tool","runner_id":"ig-fixture","tool_name":"ig.task.read","version":1},"approved_by_turn":"synthetic-fixture","approved_at":now,"expires_at":now+60}]
         }).to_string()).unwrap();
         let (tx, _rx) = super::super::test_dispatcher_channel();
-        let server = IpcServer::new(socket.clone(), "fixture-node", tx, graph.clone());
+        let server = IpcServer::new(socket.clone(), "fixture-node", tx, graph.clone())
+            .with_oauth_gate(Some(Arc::new(super::super::oauth_gate::OAuthGate::new(
+                Arc::new(FakeIssuer),
+            ))));
         let inboxes = server.inboxes();
         let leases = server.mcp_membrane_leases.clone();
         let server = tokio::spawn(async move {
@@ -175,6 +193,7 @@ async fn descriptor_response(
             endpoint_id: endpoint.into(),
             tool_name: tool.into(),
             caller_id: "fixture-caller".into(),
+            oauth_token: None,
         })
         .await
         .expect("fixture descriptor IPC request failed")
@@ -201,6 +220,7 @@ fn invocation(caller: &str, arguments: serde_json::Value) -> IpcRequest {
         caller_id: caller.into(),
         session_id: "session-1".into(),
         turn_id: "turn-1".into(),
+        oauth_token: None,
     }
 }
 
@@ -236,7 +256,8 @@ async fn native_runner_tools_real_uds_registration_scope_replacement_and_return(
                 .send_request(IpcRequest::GetRunnerTool {
                     endpoint_id: "fixture".into(),
                     tool_name: "node-recall".into(),
-                    caller_id: caller.into()
+                    caller_id: caller.into(),
+                    oauth_token: None,
                 })
                 .await
                 .unwrap(),
@@ -247,6 +268,7 @@ async fn native_runner_tools_real_uds_registration_scope_replacement_and_return(
         endpoint_id: "fixture".into(),
         tool_name: "node-recall".into(),
         caller_id: "fixture-caller".into(),
+        oauth_token: None,
     })
     .unwrap();
     old_wire["payload"]
@@ -539,4 +561,254 @@ fn native_runner_tools_observation_has_only_allowlisted_metadata() {
     assert!(!metadata.to_string().contains(canary));
     assert_eq!(metadata["policy_outcome"], "denied");
     assert_eq!(metadata["admission_duration_us"], 17);
+}
+
+// ── IntelliGraph runner over an OAuth resource ───────────────────────────────
+
+fn oauth_binding() -> serde_json::Value {
+    serde_json::json!({"scheme":"oauth_resource","issuer":"https://issuer.example",
+        "resource":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+        "allowed_clients":["claude"],"allowed_subjects":["synthetic-owner"]})
+}
+
+/// A synthetic issuer: each token names the one way its introspection
+/// differs from a good Claude token for the IntelliGraph resource.
+struct FakeIssuer;
+#[async_trait::async_trait]
+impl super::super::oauth_gate::OAuthIntrospector for FakeIssuer {
+    fn issuer(&self) -> &str {
+        "https://issuer.example"
+    }
+    async fn inspect(&self, token: &str) -> anyhow::Result<native_memory::oauth::Introspection> {
+        let now = unix_ts();
+        let mut reply = serde_json::json!({"active":true,"iss":"https://issuer.example",
+            "sub":"synthetic-owner","client_id":"claude",
+            "aud":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+            "iat":now-10,"exp":now+300,"grant_version":"0:1"});
+        match token {
+            "good" => {}
+            "memory-audience" => reply["aud"] = "https://mcp.example/memory/mcp".into(),
+            "wrong-scope" => reply["scope"] = "native-memory:recall".into(),
+            "other-client" => reply["client_id"] = "chatgpt".into(),
+            "other-subject" => reply["sub"] = "someone-else".into(),
+            "inactive" => reply["active"] = false.into(),
+            "expired" => reply["exp"] = (now - 1).into(),
+            _ => anyhow::bail!("issuer denied"),
+        }
+        Ok(serde_json::from_value(reply)?)
+    }
+}
+
+fn good_principal() -> McpOAuthPrincipal {
+    McpOAuthPrincipal {
+        iss: "https://issuer.example".into(),
+        sub: "synthetic-owner".into(),
+        client_id: "claude".into(),
+        aud: "https://mcp.example/intelligraph/mcp".into(),
+        scope: vec!["intelligraph:task.read".into()],
+        iat: 0,
+        exp: 0,
+        grant_version: None,
+    }
+}
+
+fn bearer(token: &str) -> Option<philotic_client::OAuthBearer> {
+    Some(philotic_client::OAuthBearer::new(token))
+}
+
+fn ig_advertisement() -> RunnerToolAdvertisement {
+    RunnerToolAdvertisement {
+        protocol_version: 1,
+        revision: 1,
+        tools: vec![RunnerToolDescriptor {
+            name: "ig.task.read".into(),
+            version: 1,
+            description: "synthetic exact task read".into(),
+            read_only: true,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                "required":["task_ref","expected_revision"],
+                "properties":{"task_ref":{"type":"string","minLength":1,"maxLength":200},
+                    "expected_revision":{"type":"integer","minimum":1}}}),
+        }],
+    }
+}
+
+async fn ig_runner(fixture: &Fixture) -> PhiloticClient {
+    fixture
+        .connect(
+            "ig-fixture",
+            "intel-graph-runner",
+            vec!["ig.task.read".into()],
+        )
+        .await
+}
+
+async fn ig_descriptor(client: &mut PhiloticClient, caller: &str, token: Option<&str>) -> bool {
+    matches!(
+        client
+            .send_request(IpcRequest::GetRunnerTool {
+                endpoint_id: "fixture".into(),
+                tool_name: "ig.task.read".into(),
+                caller_id: caller.into(),
+                oauth_token: token.and_then(bearer),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: true, .. }
+    )
+}
+
+fn ig_invocation(caller: &str, token: Option<&str>) -> IpcRequest {
+    IpcRequest::InvokeRunnerTool {
+        endpoint_id: "fixture".into(),
+        tool_name: "ig.task.read".into(),
+        version: 1,
+        arguments: serde_json::json!({"task_ref":"task:synthetic","expected_revision":3}),
+        caller_id: caller.into(),
+        session_id: "session-ig".into(),
+        turn_id: "turn-ig".into(),
+        oauth_token: token.and_then(bearer),
+    }
+}
+
+#[tokio::test]
+async fn native_runner_enrollment_is_per_role_prefix() {
+    let fixture = Fixture::new().await;
+    let mut ig = ig_runner(&fixture).await;
+    let mut wrong = ig_advertisement();
+    wrong.tools[0].name = "life.view.node".into();
+    assert!(
+        !advertise(&mut ig, wrong).await,
+        "ig runner cannot publish life tools"
+    );
+    assert!(advertise(&mut ig, ig_advertisement()).await);
+    let mut life = fixture.runner().await;
+    let mut wrong = advertisement();
+    wrong.tools[0].name = "ig.task.read".into();
+    assert!(
+        !advertise(&mut life, wrong).await,
+        "life runner cannot publish ig tools"
+    );
+    let mut stranger = fixture
+        .connect("ig-fixture", "graph-runner", vec!["ig.task.read".into()])
+        .await;
+    assert!(
+        !advertise(&mut stranger, ig_advertisement()).await,
+        "unenrolled role cannot publish"
+    );
+}
+
+#[tokio::test]
+async fn oauth_resource_reaches_ig_runner_only_with_an_issuer_vouched_token() {
+    let fixture = Fixture::new().await;
+    let mut ig = ig_runner(&fixture).await;
+    assert!(advertise(&mut ig, ig_advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+
+    assert!(ig_descriptor(&mut membrane, "", Some("good")).await);
+    assert!(!ig_descriptor(&mut membrane, "", None).await, "no bearer");
+    assert!(
+        !ig_descriptor(&mut membrane, "fixture-caller", None).await,
+        "bearer caller id is not an oauth caller"
+    );
+    for refused in [
+        "memory-audience",
+        "wrong-scope",
+        "other-client",
+        "other-subject",
+        "inactive",
+        "expired",
+        "unknown-to-issuer",
+    ] {
+        assert!(
+            !ig_descriptor(&mut membrane, "", Some(refused)).await,
+            "{refused}"
+        );
+    }
+    assert!(
+        !ig_descriptor(&mut membrane, "oauth-chosen-by-caller", Some("good")).await,
+        "caller cannot choose its own id"
+    );
+    // A bearer never widens a bearer-grant tool.
+    assert!(matches!(
+        membrane
+            .send_request(IpcRequest::GetRunnerTool {
+                endpoint_id: "fixture".into(),
+                tool_name: "node-recall".into(),
+                caller_id: "fixture-caller".into(),
+                oauth_token: bearer("good"),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+
+    for denied in [
+        ig_invocation("", None),
+        ig_invocation("wrong", Some("good")),
+        ig_invocation("", Some("expired")),
+        ig_invocation("", Some("memory-audience")),
+    ] {
+        assert!(matches!(
+            membrane.send_request(denied).await.unwrap(),
+            IpcResponse::Standard { ok: false, .. }
+        ));
+    }
+
+    assert!(matches!(
+        membrane
+            .send_request(ig_invocation("", Some("good")))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: true, .. }
+    ));
+    let IpcResponse::InboundTask { task_json, .. } = ig.recv_task().await.unwrap() else {
+        panic!("ig runner task")
+    };
+    let task: serde_json::Value = serde_json::from_str(&task_json).unwrap();
+    let expected = ansible_mesh_core::mcp_route::mcp_oauth_caller_id(&good_principal());
+    assert_eq!(task["identity"]["agent_id"], format!("mcp:{expected}"));
+    assert_eq!(task["tool_name"], "ig.task.read");
+    assert_eq!(task["trust"]["scheme"], "oauth_resource");
+    assert_eq!(task["trust"]["client_id"], "claude");
+    assert_eq!(
+        task["trust"]["resource"],
+        "https://mcp.example/intelligraph/mcp"
+    );
+    assert!(
+        !task_json.contains("synthetic-owner"),
+        "subject never reaches the runner in clear"
+    );
+    assert!(
+        !task_json.contains("good"),
+        "bearer never reaches the runner"
+    );
+    assert_eq!(task["reply_guest_id"], "mcp-membrane-fixture");
+}
+
+#[tokio::test]
+async fn bearer_runner_payload_is_unchanged_by_oauth_support() {
+    let fixture = Fixture::new().await;
+    let mut runner = fixture.runner().await;
+    assert!(advertise(&mut runner, advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+    assert!(matches!(
+        membrane
+            .send_request(invocation(
+                "fixture-caller",
+                serde_json::json!({"id":"goal"})
+            ))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: true, .. }
+    ));
+    let IpcResponse::InboundTask { task_json, .. } = runner.recv_task().await.unwrap() else {
+        panic!("runner task")
+    };
+    let task: serde_json::Value = serde_json::from_str(&task_json).unwrap();
+    assert_eq!(task["identity"]["agent_id"], "mcp:fixture-caller");
+    assert!(
+        task.get("trust").is_none(),
+        "bearer payload keeps its old shape"
+    );
 }

@@ -360,6 +360,13 @@ pub fn build_inbound_request(
             caller_id: envelope.sender.id.clone().unwrap_or_default(),
             session_id: envelope.session_id.clone(),
             turn_id: envelope.turn_id.clone(),
+            // Present only for an oauth_resource endpoint. The hotel
+            // introspects it and admits the result against that endpoint's
+            // binding; without it an OAuth-bound tool fails closed there.
+            oauth_token: envelope.raw_transport["oauth_token"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+                .map(philotic_client::OAuthBearer::new),
         };
     }
     if target_kind == Some("native_memory") {

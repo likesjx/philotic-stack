@@ -135,7 +135,7 @@ impl Drop for Runtime {
     }
 }
 
-fn private(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn private(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     let file = std::fs::OpenOptions::new()

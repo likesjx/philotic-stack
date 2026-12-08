@@ -954,6 +954,27 @@ pub enum RestartReason {
 }
 
 /// Represents the types of operations a Guest can perform locally over IPC to the Ansible Hotel.
+/// A caller's OAuth bearer on its way to the hotel for introspection. Its
+/// `Debug` never prints the token, so request logging cannot leak it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct OAuthBearer(String);
+
+impl OAuthBearer {
+    pub fn new(token: impl Into<String>) -> Self {
+        Self(token.into())
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for OAuthBearer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("OAuthBearer(<redacted>)")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", content = "payload")]
 #[serde(rename_all = "snake_case")]
@@ -970,6 +991,11 @@ pub enum IpcRequest {
         /// callers from an older prototype fail closed at the hotel.
         #[serde(default)]
         caller_id: String,
+        /// The caller's bearer for an `oauth_resource` endpoint. Only the
+        /// hotel introspects it and derives the caller id; the membrane never
+        /// asserts a principal.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_token: Option<OAuthBearer>,
     },
     /// Deterministic local execution with hotel-owned authority and reply pins.
     InvokeRunnerTool {
@@ -980,6 +1006,8 @@ pub enum IpcRequest {
         caller_id: String,
         session_id: String,
         turn_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        oauth_token: Option<OAuthBearer>,
     },
     ProtectedAuthority(ansible_mesh_core::privacy_rpc::ProtectedAuthorityRequest),
     /// Connect and register as an active materialized guest
@@ -6073,3 +6101,31 @@ mod build_provenance_tests {
     }
 }
 pub mod development_inspection;
+
+#[cfg(test)]
+mod oauth_bearer_tests {
+    use super::*;
+    #[test]
+    fn bearer_is_redacted_in_debug_and_plain_on_the_wire() {
+        let request = IpcRequest::GetRunnerTool {
+            endpoint_id: "e".into(),
+            tool_name: "ig.task.read".into(),
+            caller_id: String::new(),
+            oauth_token: Some(OAuthBearer::new("secret-token")),
+        };
+        assert!(!format!("{request:?}").contains("secret-token"));
+        let wire = serde_json::to_value(&request).unwrap();
+        assert_eq!(wire["payload"]["oauth_token"], "secret-token");
+        let bearer = IpcRequest::GetRunnerTool {
+            endpoint_id: "e".into(),
+            tool_name: "t".into(),
+            caller_id: "c".into(),
+            oauth_token: None,
+        };
+        assert!(
+            serde_json::to_value(&bearer).unwrap()["payload"]
+                .get("oauth_token")
+                .is_none()
+        );
+    }
+}

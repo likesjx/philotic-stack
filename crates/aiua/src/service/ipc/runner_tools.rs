@@ -2,8 +2,106 @@
 //! is the authority. A hotel restart cannot resurrect a disconnected runner.
 use super::*;
 use ansible_mesh_core::mcp_endpoint::{McpEndpointConfig, McpInboundTransform};
-use ansible_mesh_core::mcp_route::{McpAuthScheme, McpRouteTarget};
+use ansible_mesh_core::mcp_route::{McpAuthScheme, McpOAuthPrincipal, McpRouteTarget};
 use philotic_client::{RunnerToolAdvertisement, RunnerToolDescriptor};
+
+/// Enrolled native runner roles and the only tool prefix each may publish.
+/// Enrollment stays per role: an IG runner cannot publish `life.` tools and a
+/// LifeGraph runner cannot publish `ig.` tools.
+pub(super) const NATIVE_RUNNER_ROLES: &[(&str, &str)] = &[
+    ("life-graph-runner", "life."),
+    ("intel-graph-runner", "ig."),
+];
+
+pub(super) fn native_runner_prefix(role: &str) -> Option<&'static str> {
+    NATIVE_RUNNER_ROLES
+        .iter()
+        .find(|(known, _)| *known == role)
+        .map(|(_, prefix)| *prefix)
+}
+
+/// Turn a forwarded bearer into a hotel-attested principal. No bearer means a
+/// bearer-grant call (no principal). A bearer with no configured gate, or one
+/// the issuer does not vouch for, fails the call before any lookup.
+pub(super) async fn introspect_caller(
+    gate: Option<&super::oauth_gate::OAuthGate>,
+    token: Option<&philotic_client::OAuthBearer>,
+) -> anyhow::Result<Option<McpOAuthPrincipal>> {
+    let Some(token) = token else {
+        return Ok(None);
+    };
+    let gate = gate.ok_or_else(|| anyhow::anyhow!("OAuth introspection is not configured"))?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)?
+        .as_secs();
+    gate.principal(token.expose(), now)
+        .await
+        .map(Some)
+        .map_err(|_| anyhow::anyhow!("OAuth caller not admitted"))
+}
+
+/// Who the hotel admitted for one native runner call. `caller_id` is the
+/// grant's token id for bearer callers and is derived by the hotel for OAuth
+/// callers. `trust` is the hotel-built context the runner receives.
+pub(super) struct AdmittedCaller {
+    pub caller_id: String,
+    pub trust: Option<serde_json::Value>,
+}
+
+/// Admit one caller under the tool's effective auth scheme. Bearer callers
+/// never carry an OAuth principal; OAuth callers always do, and any caller id
+/// the membrane sends must equal the hotel-derived one.
+pub(super) fn admit_runner_caller(
+    auth: &McpAuthScheme,
+    exposed_name: &str,
+    caller_id: &str,
+    principal: Option<&McpOAuthPrincipal>,
+    now: u64,
+) -> anyhow::Result<AdmittedCaller> {
+    match auth {
+        McpAuthScheme::BearerToken { grants } => {
+            anyhow::ensure!(
+                principal.is_none(),
+                "bearer endpoint cannot take an oauth principal"
+            );
+            anyhow::ensure!(
+                grants.iter().any(|grant| grant.token_id == caller_id
+                    && grant.expires_at.is_none_or(|expiry| now <= expiry)
+                    && grant.scopes.iter().any(|scope| scope == exposed_name)),
+                "caller grant missing, expired, or outside tool scope"
+            );
+            Ok(AdmittedCaller {
+                caller_id: caller_id.to_owned(),
+                trust: None,
+            })
+        }
+        McpAuthScheme::OAuthResource(binding) => {
+            let principal =
+                principal.ok_or_else(|| anyhow::anyhow!("oauth endpoint requires a principal"))?;
+            let derived = binding.admit(principal, now).map_err(anyhow::Error::msg)?;
+            anyhow::ensure!(
+                caller_id.is_empty() || caller_id == derived,
+                "caller id does not match oauth principal"
+            );
+            let subject_ref = blake3::hash(principal.sub.as_bytes()).to_hex()[..32].to_owned();
+            Ok(AdmittedCaller {
+                trust: Some(serde_json::json!({
+                    "scheme": "oauth_resource",
+                    "issuer": binding.issuer,
+                    "resource": binding.resource,
+                    "scope": binding.scope,
+                    "client_id": principal.client_id,
+                    "subject_ref": subject_ref,
+                    "grant_version": principal.grant_version,
+                    "expires_at": principal.exp,
+                })),
+                caller_id: derived,
+            })
+        }
+        // External native calls always need an explicit authenticated caller.
+        McpAuthScheme::None => anyhow::bail!("native runner requires authentication"),
+    }
+}
 
 /// Telemetry is a narrow projection, never a copy of an IPC envelope. Opaque
 /// refs correlate events without putting arbitrary identity strings in logs.
@@ -32,6 +130,15 @@ impl NativeToolObservation<'_> {
     pub(super) fn emit(self) {
         info!(native_graph_transaction = %self.metadata(), "Native graph policy transaction");
     }
+}
+
+pub(super) struct ResolvedRunnerTool {
+    pub descriptor: RunnerToolDescriptor,
+    pub runner: RoleSubscriber,
+    pub runner_role: String,
+    pub config: McpEndpointConfig,
+    pub membrane: String,
+    pub caller: AdmittedCaller,
 }
 
 #[cfg(test)]
@@ -97,19 +204,20 @@ impl IpcServer {
             let guest = graph
                 .get_guest(&hotel, &identity.guest_id)?
                 .ok_or_else(|| anyhow::anyhow!("runner is not a hotel-managed guest"))?;
-            // This first increment enrolls LifeGraph's read surface only. The
-            // generic graph datasource and raw Cypher remain internal.
+            // Only enrolled native roles publish, each inside its own read
+            // surface. The generic graph datasource and raw queries remain
+            // internal.
+            let prefix = native_runner_prefix(&identity.role);
             anyhow::ensure!(
-                guest.is_active
-                    && guest.role == identity.role
-                    && identity.role == "life-graph-runner",
+                guest.is_active && guest.role == identity.role && prefix.is_some(),
                 "runner role is not enrolled"
             );
+            let prefix = prefix.unwrap_or_default();
             anyhow::ensure!(
                 advertisement
                     .tools
                     .iter()
-                    .all(|tool| tool.name.starts_with("life.")
+                    .all(|tool| tool.name.starts_with(prefix)
                         && tool.read_only
                         && identity.supported_tools.contains(&tool.name)),
                 "tool outside runner's enrolled scope"
@@ -182,12 +290,8 @@ impl IpcServer {
         endpoint_id: &str,
         exposed_name: &str,
         caller_id: &str,
-    ) -> anyhow::Result<(
-        RunnerToolDescriptor,
-        RoleSubscriber,
-        McpEndpointConfig,
-        String,
-    )> {
+        principal: Option<&McpOAuthPrincipal>,
+    ) -> anyhow::Result<ResolvedRunnerTool> {
         let membrane = format!("mcp-membrane-{endpoint_id}");
         let identity = identity.ok_or_else(|| anyhow::anyhow!("unregistered membrane"))?;
         anyhow::ensure!(
@@ -240,15 +344,13 @@ impl IpcServer {
             .iter()
             .find(|spec| spec.name == exposed_name)
             .ok_or_else(|| anyhow::anyhow!("tool not granted to endpoint"))?;
-        match config.effective_auth(spec) {
-            McpAuthScheme::BearerToken { grants } => anyhow::ensure!(
-                grants.iter().any(|grant| grant.token_id == caller_id
-                    && grant.expires_at.is_none_or(|expiry| unix_ts() <= expiry)
-                    && grant.scopes.iter().any(|scope| scope == exposed_name)),
-                "caller grant missing, expired, or outside tool scope"
-            ),
-            McpAuthScheme::None => anyhow::bail!("native runner requires bearer authentication"),
-        }
+        let caller = admit_runner_caller(
+            &config.effective_auth(spec),
+            exposed_name,
+            caller_id,
+            principal,
+            unix_ts(),
+        )?;
         let McpInboundTransform::FieldMap {
             action,
             target:
@@ -270,9 +372,12 @@ impl IpcServer {
             .get_guest(&lease.authority_hotel, runner_id)?
             .ok_or_else(|| anyhow::anyhow!("runner enrollment removed"))?;
         anyhow::ensure!(
-            guest.is_active && guest.role == "life-graph-runner",
+            guest.is_active
+                && native_runner_prefix(&guest.role)
+                    .is_some_and(|prefix| tool_name.starts_with(prefix)),
             "runner enrollment disabled"
         );
+        let runner_role = guest.role.clone();
         anyhow::ensure!(
             config
                 .preapproval_rules
@@ -288,7 +393,7 @@ impl IpcServer {
         );
         let guard = inboxes.lock().await;
         let runner = guard
-            .get("life-graph-runner")
+            .get(runner_role.as_str())
             .and_then(|entries| {
                 entries
                     .iter()
@@ -305,7 +410,14 @@ impl IpcServer {
             })
             .ok_or_else(|| anyhow::anyhow!("runner descriptor missing or stale"))?;
         // Return a single descriptor, never the runner's full catalog.
-        Ok((descriptor.clone(), runner.clone(), config, membrane))
+        Ok(ResolvedRunnerTool {
+            descriptor: descriptor.clone(),
+            runner: runner.clone(),
+            runner_role,
+            config,
+            membrane,
+            caller,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -323,11 +435,20 @@ impl IpcServer {
         caller_id: &str,
         session_id: &str,
         turn_id: &str,
+        principal: Option<&McpOAuthPrincipal>,
     ) -> IpcResponse {
         let started = std::time::Instant::now();
         let mut operation = None;
+        let mut observed_caller = caller_id.to_owned();
         let dispatch = async {
-            let (descriptor, runner, config, membrane) = Self::resolve_runner_tool(
+            let ResolvedRunnerTool {
+                descriptor,
+                runner,
+                runner_role,
+                config,
+                membrane,
+                caller,
+            } = Self::resolve_runner_tool(
                 graph,
                 inboxes,
                 leases,
@@ -335,8 +456,10 @@ impl IpcServer {
                 endpoint_id,
                 exposed_name,
                 caller_id,
+                principal,
             )
             .await?;
+            observed_caller = caller.caller_id.clone();
             operation = Some(descriptor.name.clone());
             anyhow::ensure!(
                 identity.is_some_and(|id| id.role == "mcp-membrane" && id.guest_id == membrane),
@@ -362,18 +485,14 @@ impl IpcServer {
                 .iter()
                 .find(|spec| spec.name == exposed_name)
                 .unwrap();
-            match config.effective_auth(spec) {
-                McpAuthScheme::BearerToken { grants } => anyhow::ensure!(
-                    grants.iter().any(|grant| grant.token_id == caller_id
-                        && grant.expires_at.is_none_or(|expiry| unix_ts() <= expiry)
-                        && grant.scopes.iter().any(|scope| scope == exposed_name)),
-                    "caller grant missing, expired, or outside tool scope"
-                ),
-                // External native calls always need an explicit bearer grant.
-                McpAuthScheme::None => {
-                    anyhow::bail!("native runner requires bearer authentication")
-                }
-            }
+            // Re-admit at dispatch time: expiry is checked again here.
+            let caller = admit_runner_caller(
+                &config.effective_auth(spec),
+                exposed_name,
+                caller_id,
+                principal,
+                unix_ts(),
+            )?;
             anyhow::ensure!(
                 config
                     .preapproval_rules
@@ -390,10 +509,16 @@ impl IpcServer {
             descriptor
                 .validate_arguments(&arguments)
                 .map_err(anyhow::Error::msg)?;
-            let payload = serde_json::json!({"action":"execute_tool", "tool_name":descriptor.name,
-                "arguments":arguments,"identity":{"agent_id":format!("mcp:{caller_id}")},
+            let mut payload = serde_json::json!({"action":"execute_tool", "tool_name":descriptor.name,
+                "arguments":arguments,"identity":{"agent_id":format!("mcp:{}", caller.caller_id)},
                 "session_id":session_id,"turn_id":turn_id,
                 "reply_to":node,"reply_role":"mcp-membrane","reply_guest_id":membrane});
+            // Bearer payloads are unchanged; only OAuth callers add the
+            // hotel-built trust context. The runner never sees the token or
+            // the subject in clear.
+            if let Some(trust) = caller.trust {
+                payload["trust"] = trust;
+            }
             // Keep the registry locked through queue admission. Replacement or
             // disconnect cannot redirect this call to an older incarnation.
             let guard = inboxes.lock().await;
@@ -416,7 +541,7 @@ impl IpcServer {
             );
             anyhow::ensure!(
                 guard
-                    .get("life-graph-runner")
+                    .get(runner_role.as_str())
                     .is_some_and(|entries| entries
                         .iter()
                         .any(|entry| entry.conn_id == runner.conn_id
@@ -440,7 +565,7 @@ impl IpcServer {
             allowed: dispatch.is_ok(),
             endpoint: endpoint_id,
             exposed_tool: exposed_name,
-            caller: caller_id,
+            caller: &observed_caller,
             session: session_id,
             turn: turn_id,
             operation: operation.as_deref(),

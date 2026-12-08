@@ -25,6 +25,10 @@ pub struct JsonRpcResponse {
         [u8; 32],
         std::time::Instant,
     )>,
+    /// Protected-resource metadata URL for a refused `oauth_resource` call;
+    /// the HTTP layer turns it into a 401 `WWW-Authenticate` challenge.
+    #[serde(skip)]
+    pub oauth_challenge: Option<String>,
     pub jsonrpc: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub result: Option<Value>,
@@ -37,6 +41,7 @@ impl JsonRpcResponse {
     pub fn ok(id: Value, result: Value) -> Self {
         Self {
             native_release: None,
+            oauth_challenge: None,
             jsonrpc: "2.0",
             result: Some(result),
             error: None,
@@ -47,6 +52,7 @@ impl JsonRpcResponse {
     pub fn err(id: Value, code: i32, message: impl Into<String>) -> Self {
         Self {
             native_release: None,
+            oauth_challenge: None,
             jsonrpc: "2.0",
             result: None,
             error: Some(JsonRpcError {

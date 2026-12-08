@@ -115,8 +115,142 @@ pub enum McpAuthScheme {
     /// Each caller presents a bearer token. Membrane fetches the BLAKE3 hash
     /// from the vault and compares in constant time.
     BearerToken { grants: Vec<McpTokenGrant> },
+    /// One OAuth protected resource. The membrane authenticates the caller
+    /// with the issuer and forwards an attested [`McpOAuthPrincipal`]; the
+    /// hotel admits it against this binding. Only native runner tools accept
+    /// it today; every other path fails closed.
+    #[serde(rename = "oauth_resource")]
+    OAuthResource(McpOAuthResource),
     /// No authentication — only valid for loopback/internal routes.
     None,
+}
+
+/// Longest token lifetime the hotel accepts from an OAuth principal, in
+/// seconds. Matches the native-memory resource contract.
+pub const MCP_OAUTH_MAX_TOKEN_LIFETIME_SECS: u64 = 900;
+
+/// Pinned OAuth protected-resource binding for an MCP tool or endpoint.
+///
+/// Contains no secret material. `allowed_clients` and `allowed_subjects` are
+/// exact allowlists; an empty list admits nobody.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthResource {
+    /// Issuer origin, `https://host` with no path or trailing slash.
+    pub issuer: String,
+    /// Exact resource indicator and token audience, e.g.
+    /// `https://mcp.example/intelligraph/mcp`.
+    pub resource: String,
+    /// The one scope a token must carry for this binding.
+    pub scope: String,
+    pub allowed_clients: Vec<String>,
+    pub allowed_subjects: Vec<String>,
+}
+
+/// Introspection result the membrane attests for one OAuth caller. It is
+/// never parsed from caller-supplied claims; the hotel trusts it only from a
+/// leased membrane connection, and only against a matching binding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpOAuthPrincipal {
+    pub iss: String,
+    pub sub: String,
+    pub client_id: String,
+    pub aud: String,
+    pub scope: Vec<String>,
+    pub iat: u64,
+    pub exp: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grant_version: Option<String>,
+}
+
+fn oauth_label(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 256 && value.bytes().all(|b| b.is_ascii_graphic())
+}
+
+fn https_origin_or_resource(value: &str, origin_only: bool) -> bool {
+    let Some(rest) = value.strip_prefix("https://") else {
+        return false;
+    };
+    if !oauth_label(value) || value.contains(['?', '#', '@', '\\']) {
+        return false;
+    }
+    let (host, path) = rest.split_once('/').map_or((rest, ""), |(h, p)| (h, p));
+    if host.is_empty() {
+        return false;
+    }
+    if origin_only {
+        path.is_empty() && !value.ends_with('/')
+    } else {
+        !path.is_empty()
+            && !path.ends_with('/')
+            && !path
+                .split('/')
+                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    }
+}
+
+impl McpOAuthResource {
+    /// Structural check of the binding itself, independent of any caller.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !https_origin_or_resource(&self.issuer, true) {
+            return Err("oauth binding issuer must be an https origin");
+        }
+        if !https_origin_or_resource(&self.resource, false) {
+            return Err("oauth binding resource must be an exact https path");
+        }
+        if !oauth_label(&self.scope) || self.scope.contains(' ') {
+            return Err("oauth binding scope must be one token");
+        }
+        if self.allowed_clients.is_empty()
+            || self.allowed_subjects.is_empty()
+            || !self
+                .allowed_clients
+                .iter()
+                .chain(&self.allowed_subjects)
+                .all(|v| oauth_label(v))
+        {
+            return Err("oauth binding needs exact client and subject allowlists");
+        }
+        Ok(())
+    }
+
+    /// Admit an attested principal at `now` (unix seconds). Returns the
+    /// hotel-derived caller id; the caller never chooses it.
+    pub fn admit(&self, principal: &McpOAuthPrincipal, now: u64) -> Result<String, &'static str> {
+        self.validate()?;
+        if principal.iss != self.issuer
+            || principal.aud != self.resource
+            || !self.allowed_clients.contains(&principal.client_id)
+            || !self.allowed_subjects.contains(&principal.sub)
+        {
+            return Err("oauth principal outside binding");
+        }
+        if !principal.scope.iter().any(|scope| scope == &self.scope) {
+            return Err("oauth principal lacks binding scope");
+        }
+        if principal.iat > now
+            || principal.exp <= now
+            || principal.exp <= principal.iat
+            || principal.exp - principal.iat > MCP_OAUTH_MAX_TOKEN_LIFETIME_SECS
+        {
+            return Err("oauth principal expired or outside lifetime");
+        }
+        Ok(mcp_oauth_caller_id(principal))
+    }
+}
+
+/// Stable caller id for an OAuth principal: issuer, client and subject only,
+/// hashed so the subject never appears in clear in grants, logs or payloads.
+pub fn mcp_oauth_caller_id(principal: &McpOAuthPrincipal) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for part in [&principal.iss, &principal.client_id, &principal.sub] {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    let digest = hash.finalize();
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("oauth-{hex}")
 }
 
 /// A single caller grant within a `BearerToken` auth scheme.
@@ -208,6 +342,105 @@ mod tests {
             }
         );
         assert_eq!(mcp_caller_principal("claude-cloud"), "mcp:claude-cloud");
+    }
+
+    fn oauth_binding() -> McpOAuthResource {
+        McpOAuthResource {
+            issuer: "https://issuer.example".into(),
+            resource: "https://mcp.example/intelligraph/mcp".into(),
+            scope: "intelligraph:task.read".into(),
+            allowed_clients: vec!["claude".into()],
+            allowed_subjects: vec!["owner".into()],
+        }
+    }
+
+    fn oauth_principal() -> McpOAuthPrincipal {
+        McpOAuthPrincipal {
+            iss: "https://issuer.example".into(),
+            sub: "owner".into(),
+            client_id: "claude".into(),
+            aud: "https://mcp.example/intelligraph/mcp".into(),
+            scope: vec!["intelligraph:task.read".into()],
+            iat: 100,
+            exp: 400,
+            grant_version: Some("0:1".into()),
+        }
+    }
+
+    #[test]
+    fn oauth_resource_wire_shape_and_round_trip() {
+        let scheme = McpAuthScheme::OAuthResource(oauth_binding());
+        let wire = serde_json::to_value(&scheme).unwrap();
+        assert_eq!(wire["scheme"], "oauth_resource");
+        assert_eq!(wire["resource"], "https://mcp.example/intelligraph/mcp");
+        round_trip(&scheme);
+    }
+
+    #[test]
+    fn oauth_admit_accepts_exact_principal_and_derives_caller() {
+        let caller = oauth_binding().admit(&oauth_principal(), 200).unwrap();
+        assert!(caller.starts_with("oauth-") && caller.len() == 38);
+        assert!(!caller.contains("owner"), "subject never in clear");
+        let mut other = oauth_principal();
+        other.sub = "someone-else".into();
+        let mut binding = oauth_binding();
+        binding.allowed_subjects.push("someone-else".into());
+        assert_ne!(binding.admit(&other, 200).unwrap(), caller);
+    }
+
+    #[test]
+    fn oauth_admit_rejects_every_mismatch() {
+        let binding = oauth_binding();
+        type PrincipalEdit = Box<dyn Fn(&mut McpOAuthPrincipal)>;
+        let cases: Vec<PrincipalEdit> = vec![
+            Box::new(|p| p.iss = "https://evil.example".into()),
+            Box::new(|p| p.aud = "https://mcp.example/memory/mcp".into()),
+            Box::new(|p| p.aud = "https://mcp.example/intelligraph/mcp/".into()),
+            Box::new(|p| p.aud = "https://mcp.example/mcp".into()),
+            Box::new(|p| p.client_id = "chatgpt".into()),
+            Box::new(|p| p.sub = "stranger".into()),
+            Box::new(|p| p.scope = vec!["native-memory:recall".into()]),
+            Box::new(|p| p.scope = vec![]),
+            Box::new(|p| p.exp = 200),
+            Box::new(|p| p.iat = 201),
+            Box::new(|p| p.exp = p.iat + MCP_OAUTH_MAX_TOKEN_LIFETIME_SECS + 1),
+        ];
+        for (index, mutate) in cases.iter().enumerate() {
+            let mut principal = oauth_principal();
+            if index == 10 {
+                principal.iat = 150;
+            }
+            mutate(&mut principal);
+            assert!(
+                binding.admit(&principal, 200).is_err(),
+                "case {index} admitted"
+            );
+        }
+    }
+
+    #[test]
+    fn oauth_binding_validation_fails_closed() {
+        type ResourceEdit = Box<dyn Fn(&mut McpOAuthResource)>;
+        let edits: Vec<ResourceEdit> = vec![
+            Box::new(|b| b.issuer = "http://issuer.example".into()),
+            Box::new(|b| b.issuer = "https://issuer.example/".into()),
+            Box::new(|b| b.issuer = "https://issuer.example/path".into()),
+            Box::new(|b| b.resource = "https://mcp.example".into()),
+            Box::new(|b| b.resource = "https://mcp.example/intelligraph/mcp/".into()),
+            Box::new(|b| b.resource = "https://mcp.example/a/../mcp".into()),
+            Box::new(|b| b.resource = "https://mcp.example/mcp?x=1".into()),
+            Box::new(|b| b.scope = "a b".into()),
+            Box::new(|b| b.scope = String::new()),
+            Box::new(|b| b.allowed_clients.clear()),
+            Box::new(|b| b.allowed_subjects.clear()),
+        ];
+        for (index, edit) in edits.iter().enumerate() {
+            let mut binding = oauth_binding();
+            edit(&mut binding);
+            assert!(binding.validate().is_err(), "edit {index} accepted");
+            assert!(binding.admit(&oauth_principal(), 200).is_err());
+        }
+        assert!(oauth_binding().validate().is_ok());
     }
 
     #[test]
