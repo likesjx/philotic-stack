@@ -53,6 +53,10 @@ ENABLE_FILE = Path(
 MAX_TURNS = int(os.environ.get("IG_RUNNER_MAX_TURNS", "80"))
 TIMEOUT_S = int(os.environ.get("IG_RUNNER_TIMEOUT_S", str(45 * 60)))
 ACCEPT_TIMEOUT_S = int(os.environ.get("IG_RUNNER_ACCEPT_TIMEOUT_S", str(30 * 60)))
+# Worker commits carry the runner's own git identity, not the operator's
+# global git user, so a branch shows which commits an agent made.
+GIT_NAME = os.environ.get("IG_RUNNER_GIT_NAME", f"{AGENT} graph runner")
+GIT_EMAIL = os.environ.get("IG_RUNNER_GIT_EMAIL", f"{AGENT}@graph-runner.invalid")
 
 ELIGIBLE_STATUSES = {"open", "ready", "todo"}
 DONE_STATUSES = {"done", "completed", "closed", "merged", "archived", "superseded"}
@@ -149,6 +153,32 @@ def acceptance_commands(props: dict) -> list[str]:
     return []
 
 
+def task_text(props: dict) -> str:
+    """The text the worker gets: the task body plus its scope and source.
+
+    The body is the first of content, description or summary. Scope and
+    source are separate properties that tasks often carry instead of a body,
+    so they are passed on too, labelled, rather than dropped.
+    """
+    parts = []
+    body = props.get("content") or props.get("description") or props.get("summary")
+    if isinstance(body, str) and body.strip():
+        parts.append(body.strip())
+    for key in ("scope", "source"):
+        val = props.get(key)
+        if isinstance(val, (list, tuple)):
+            val = ", ".join(str(v) for v in val if str(v).strip())
+        if isinstance(val, str) and val.strip():
+            parts.append(f"{key.capitalize()}: {val.strip()}")
+    return "\n\n".join(parts)
+
+
+def has_work_text(props: dict) -> bool:
+    """A task needs a body or a scope to be worked; a source alone says too little."""
+    body = props.get("content") or props.get("description") or props.get("summary")
+    return bool((isinstance(body, str) and body.strip()) or str(props.get("scope") or "").strip())
+
+
 def acceptance_ok(cmd: str) -> bool:
     return any(p.match(cmd) for p in ACCEPTANCE_PATTERNS)
 
@@ -163,6 +193,8 @@ def evaluate(node: dict, active_task_ids: set[str], blockers: list[dict]) -> Can
         c.reasons.append(f"status {status or 'unset'!r} is not open")
     if p.get("autorun") is not True:
         c.reasons.append("autorun is not true (operator opt-in per task)")
+    if not has_work_text(p):
+        c.reasons.append("no task text: set content, description, summary or scope")
     cmds = acceptance_commands(p)
     if not cmds:
         c.reasons.append("no acceptance_cmd: nothing to gate the result on")
@@ -344,7 +376,7 @@ def reserve(task: Candidate, session_id: str) -> str | None:
 
 def build_prompt(task: dict, session_id: str, branch: str, cmds: list[str]) -> str:
     p = task.get("properties") or {}
-    body = p.get("content") or p.get("description") or p.get("summary") or ""
+    body = task_text(p)
     links = ", ".join(x for x in (p.get("proposal_id"), p.get("seam_id")) if x) or "none recorded"
     return f"""You are working one IntelliGraph task unattended, as agent {AGENT}.
 Follow the graph-task-runner skill. The runner already did session bootstrap:
@@ -526,7 +558,9 @@ def work_once(dry_run: bool = False) -> int:
         })
 
         env = dict(os.environ, CLAUDE_GRAPH_RUNNER="1", IG_SESSION_ID=session_id, IG_TASK_ID=task.id,
-                   IG_RUNNER_AGENT=AGENT)
+                   IG_RUNNER_AGENT=AGENT, GIT_AUTHOR_NAME=GIT_NAME, GIT_AUTHOR_EMAIL=GIT_EMAIL,
+                   GIT_COMMITTER_NAME=GIT_NAME, GIT_COMMITTER_EMAIL=GIT_EMAIL)
+        receipt["git_author"] = f"{GIT_NAME} <{GIT_EMAIL}>"
         claude = run_claude(wt, build_prompt(task.node, session_id, branch, cmds), env, log_dir)
         outcome = parse_outcome(claude.get("result", ""))
         receipt.update({k: claude.get(k) for k in ("exit_code", "timed_out", "cost_usd", "num_turns",
