@@ -159,31 +159,25 @@ Follow-up read, 2026-12-08 03:39 UTC (`sudo -n iptables -S INPUT`, `ss`):
   mentions 19101, so traffic from Traefik's bridge falls through to ufw, which
   drops it silently (a timeout, not a refusal). The exact ufw rule was not printed.
 
-**Cause: host firewall.** Fix (needs Jared's yes), narrowest form, Traefik's bridge only:
+**Correction, 2026-12-08 03:45 UTC.** The accept rule above was applied with
+Jared's yes (live, and as line 72 of `rules.v4`, backup
+`rules.v4.bak.20261208`), and its counter stayed at 0. The real drop is a
+separate nftables table that runs before iptables:
 
-```bash
-# live, takes effect at once; inserted next to the existing MCP accepts
-sudo iptables -I INPUT 2 -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT
+```
+table ip philotic_native_guard_20261128 {
+  chain native_input {
+    type filter hook input priority raw - 1; policy accept;
+    ip daddr 172.18.0.1 tcp dport 19101 counter drop comment "philotic-native-19101-20261128"
+  }
+}
 ```
 
-Persist it by adding the same rule as an `-A INPUT ...` line next to the 8911/8912/9100
-lines in `/etc/iptables/rules.v4`. Do not reload the whole file with
-`iptables-restore`, because ufw's chains live in the same tables.
+It looks deliberate (dated Nov 28) and is not in this repo. Before removing it,
+find out who added it and why, and get Jared's yes. Removal, if approved:
+`sudo nft delete table ip philotic_native_guard_20261128`, plus whatever unit or
+script recreates it at boot. Undo: recreate the table with the rule above.
 
-Check from outside afterwards:
-
-```bash
-curl -s -o /dev/null -w '%{http_code}\n' https://mcp.jaredlikes.com/.well-known/oauth-protected-resource/native-memory/mcp   # 200
-```
-
-Rollback:
-
-```bash
-sudo iptables -D INPUT -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT
-```
-
-and remove the line from `rules.v4`.
-
-Open question: the host's own connection to `172.18.0.1:19101` also timed out,
-which ufw usually lets through on `lo`. If the outside check still fails after
-the rule, read `sudo iptables -S ufw-before-input` and `ufw-user-input` next.
+The iptables accept stays useful once the guard is gone. Its undo is
+`sudo iptables -D INPUT -i br-d30072861a58 -p tcp -m tcp --dport 19101 -j ACCEPT`
+and deleting line 72 from `/etc/iptables/rules.v4`.
