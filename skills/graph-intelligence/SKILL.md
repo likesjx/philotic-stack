@@ -37,6 +37,50 @@ This is the standard flow for an agent picking up and completing work:
 The flow ends at `session_close`. Do not scan afterwards — see
 [Scan Policy](#scan-policy-manual-only).
 
+### Goal to Task
+
+Priti and Ellis asked for this chain on 2026-12-09, alongside Ready and Done.
+
+```
+Goal           outcome owned by a lead; a browse grouping, never a storage parent
+ └─ proposal → decision → design
+     └─ task   the unit a runner picks up; one accountable owner
+         ├─ dependencies   tasks it waits on
+         ├─ pinned code    the exact revision it works against
+         ├─ evidence       a receipt for each attempt and transition
+         └─ next action    who does what next, or what clears a hold
+```
+
+- A goal links the proposal, decision, design and tasks that deliver it. It
+  never reparents a task, and it needs no schema change.
+- Goal, Work and Team views resolve to the same task ID, owner and evidence.
+  Existing links by exact ID keep working.
+
+### Ready and Done
+
+Agreed by both teams (Priti and Ellis proposed it on 2026-12-09; Valentine
+and Silas agreed). It sits here because there is no separate Agent Workflow
+skill.
+
+- **Ready** requires a bounded goal and seam, one accountable owner, exact
+  output and pass/stop criteria, prerequisites, and a qualified, authorized
+  lane. A task missing a prerequisite stays Not Ready, with an owner and a
+  next action.
+- **Acceptance is not a start.** A task moves through requested, received,
+  accepted, observed start and independently verified. Release is separate
+  and needs Jared's yes. A docs task can close at verified.
+- **Done** requires passing evidence on the exact artifact, plus any required
+  independent verification. Verify the exact revision; never verify by
+  redeploying.
+- **A producer marks its work ready for verification**, never independently
+  verified. Another agent verifies.
+- **Keep proofs separate**: package, runtime, two-client outcome and release
+  are each proved on their own.
+- **Every hold names its owner and what clears it.** Three failed checks
+  means blocked, not another retry.
+- **Log a receipt** at each start, stop, handoff and completion. A lead logs
+  it for an agent that can't write.
+
 ⚠️ **CRITICAL**: Before calling `session_start`, you MUST verify the seam exists and follow the full session protocol. See the `session-hygiene` skill for the complete agent session protocol. Failure to follow this protocol creates orphaned workstreams and breaks the coordination system.
 
 Use `graph_agent_dashboard` at any time to see who else is working and on what.
@@ -54,7 +98,6 @@ Mechanics live in the `sver-harness` skill.
   such as `just intel-graph-maintain`.
 - Use the graph MCP tools instead to read and update the graph.
 - **Only Jared runs a scan**, by hand.
-- The existing 6-hourly scheduled scan stays for now.
 
 The scan entries in the tool, CLI, REST and maintenance references below
 describe what exists; they do not permit agents to run them.
