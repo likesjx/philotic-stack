@@ -194,3 +194,28 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
 
     Ok(result)
 }
+
+/// A `git` command that reads a repository without writing to it.
+///
+/// Every Git call the scanner and the scan audit make goes through this, so
+/// the settings do not depend on the caller's environment:
+///
+/// - every inherited `GIT_*` variable is removed, so nothing can point Git at
+///   another repository, index, object store or config (`GIT_DIR`,
+///   `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS` and the rest);
+/// - `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`, so a status or diff
+///   never refreshes and rewrites the index;
+/// - `core.fsmonitor=false`, so no fsmonitor hook or daemon is started;
+/// - `GIT_TERMINAL_PROMPT=0`, so Git never waits on a prompt.
+pub(crate) fn read_only_git() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    cmd
+}

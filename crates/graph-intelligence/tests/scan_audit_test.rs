@@ -9,7 +9,7 @@ use std::process::Command;
 
 use graph_intelligence::scanner::audit::{
     audit_scan, check_output_path, fingerprint_db, input_manifest, snapshot_database_with,
-    write_new_report, AuditOptions, SourceResolver,
+    write_new_report, AuditFailure, AuditOptions, SourceResolver,
 };
 use graph_intelligence::{full_scan, GraphEngine, Mutation, ScanConfig};
 use sha2::{Digest, Sha256};
@@ -23,10 +23,12 @@ fn config() -> ScanConfig {
     }
 }
 
+/// Every entry, identifiers shown, values redacted: what a local review uses.
 fn all() -> AuditOptions {
     AuditOptions {
         max_items: None,
         show_values: false,
+        show_identifiers: true,
     }
 }
 
@@ -136,18 +138,41 @@ fn tree(dir: &Path) -> BTreeMap<String, String> {
             .unwrap()
             .as_nanos();
         let value = if meta.is_file() {
-            let bytes = fs::read(entry.path()).unwrap();
-            format!(
-                "file {} {mtime} {}",
-                bytes.len(),
-                hex::encode(Sha256::digest(&bytes))
-            )
+            match fs::read(entry.path()) {
+                Ok(bytes) => format!(
+                    "file {} {mtime} {}",
+                    bytes.len(),
+                    hex::encode(Sha256::digest(&bytes))
+                ),
+                // A file the test made unreadable: compare what can be seen.
+                Err(_) => format!(
+                    "file {} {mtime} unreadable {:o}",
+                    meta.len(),
+                    meta.permissions().mode_bits()
+                ),
+            }
         } else {
             format!("{:?} {mtime}", meta.file_type())
         };
         out.insert(entry.path().display().to_string(), value);
     }
     out
+}
+
+trait ModeBits {
+    fn mode_bits(&self) -> u32;
+}
+
+impl ModeBits for fs::Permissions {
+    #[cfg(unix)]
+    fn mode_bits(&self) -> u32 {
+        use std::os::unix::fs::PermissionsExt;
+        self.mode()
+    }
+    #[cfg(not(unix))]
+    fn mode_bits(&self) -> u32 {
+        u32::from(self.readonly())
+    }
 }
 
 fn assert_same_tree(before: &BTreeMap<String, String>, after: &BTreeMap<String, String>) {
@@ -363,7 +388,7 @@ fn values_are_redacted_unless_asked() {
     let (root, db) = seeded(dir.path());
 
     let redacted = audit_scan(&db, &root, &config(), &all()).unwrap();
-    assert!(redacted.values_redacted);
+    assert!(redacted.redaction.values);
     let json = serde_json::to_string(&redacted).unwrap();
     assert!(!json.contains("\"preview\""));
     assert!(!json.contains("now documented differently"));
@@ -382,10 +407,11 @@ fn values_are_redacted_unless_asked() {
         &AuditOptions {
             max_items: None,
             show_values: true,
+            show_identifiers: true,
         },
     )
     .unwrap();
-    assert!(!shown.values_redacted);
+    assert!(!shown.redaction.values);
     assert!(serde_json::to_string(&shown)
         .unwrap()
         .contains("now documented differently"));
@@ -413,10 +439,15 @@ fn report_must_go_to_a_new_file_outside_every_input() {
 
     let out = elsewhere.path().join("report.json");
     check_output_path(&out, &db, &root).unwrap();
-    write_new_report(&out, "{}").unwrap();
+    // The writer checks the path itself, whoever calls it.
+    for inside in [root.join("report.json"), dir.path().join("report.json")] {
+        assert!(write_new_report(&inside, &db, &root, "{}").is_err());
+        assert!(!inside.exists());
+    }
+    write_new_report(&out, &db, &root, "{}").unwrap();
     let err = check_output_path(&out, &db, &root).unwrap_err();
     assert!(err.to_string().contains("already exists"));
-    assert!(write_new_report(&out, "{}").is_err());
+    assert!(write_new_report(&out, &db, &root, "{}").is_err());
 }
 
 #[test]
@@ -468,13 +499,19 @@ fn scan_that_fails_part_way_leaves_every_input_unchanged() {
     let before = fingerprint_db(&db).unwrap();
     let files_before = tree(dir.path());
 
-    let report = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap();
+    let report = audit_scan(&db, &root, &config(), &all()).unwrap();
 
     assert!(report
         .scan_error
         .as_deref()
         .is_some_and(|e| e.contains("synthetic failure")));
     assert!(report.zero_write);
+
+    // Shared evidence keeps the error's class, not its text.
+    let shared = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap();
+    let diagnostic = shared.scan_error.as_deref().unwrap();
+    assert!(diagnostic.starts_with("sqlite "), "{diagnostic}");
+    assert!(!diagnostic.contains("synthetic failure"), "{diagnostic}");
     assert_eq!(fingerprint_db(&db).unwrap(), before);
     assert_same_tree(&files_before, &tree(dir.path()));
 }
@@ -566,8 +603,11 @@ fn scan_audit_binary_writes_only_a_new_report_outside_the_inputs() {
     let json = fs::read_to_string(&out).unwrap();
     let report: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(report["zero_write"], true);
-    assert_eq!(report["values_redacted"], true);
+    assert_eq!(report["redaction"]["values"], true);
+    assert_eq!(report["redaction"]["identifiers"], true);
     assert!(!json.contains("\"preview\""));
+    assert!(!json.contains(dir.path().to_str().unwrap()));
+    assert!(!json.contains("felix"));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -579,4 +619,393 @@ fn scan_audit_binary_writes_only_a_new_report_outside_the_inputs() {
         "an existing report is never overwritten"
     );
     assert_same_tree(&files_before, &tree(dir.path()));
+}
+
+fn failure(err: &anyhow::Error) -> &AuditFailure {
+    err.downcast_ref::<AuditFailure>()
+        .unwrap_or_else(|| panic!("not an AuditFailure: {err:#}"))
+}
+
+/// Insert a record the scan does not produce, so the scan removes it or
+/// flags it missing, pointing at `file_path`.
+fn add_doc_node(db: &Path, id: &str, file_path: &str, properties: &str) {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    conn.execute(
+        "INSERT INTO nodes (id, kind, name, properties, file_path, worktree, created_at, updated_at)
+         VALUES (?1, 'doc', ?1, ?3, ?2, 'develop', '2026-12-08T00:00:00Z', '2026-12-08T00:00:00Z')",
+        [id, file_path, properties],
+    )
+    .unwrap();
+}
+
+fn absence<'a>(
+    report: &'a graph_intelligence::scanner::audit::ScanAuditReport,
+    record: &str,
+) -> &'a graph_intelligence::scanner::audit::RemovedRecord {
+    report
+        .removed_records
+        .iter()
+        .chain(report.flagged_missing.iter())
+        .find(|r| r.record == record)
+        .unwrap_or_else(|| panic!("{record} neither removed nor flagged missing"))
+}
+
+/// Out-of-root sources, all synthetic. The library refuses a configuration
+/// root or a symlink that leaves the scan root before it reads the database,
+/// runs the final check on the way out, and never reads a stored path that
+/// resolves outside the root.
+#[test]
+fn out_of_root_sources_are_refused_or_never_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let outside = dir.path().join("outside");
+    write(
+        &outside,
+        "secret.md",
+        "# Outside secret\n\nnot part of the repo\n",
+    );
+    add_doc_node(&db, "doc:outside-relative", "../outside/secret.md", "{}");
+    add_doc_node(
+        &db,
+        "doc:outside-absolute",
+        outside.join("secret.md").to_str().unwrap(),
+        "{}",
+    );
+
+    // A stored path outside the root is classed outside_root, not read.
+    let files_before = tree(dir.path());
+    let report = audit_scan(&db, &root, &config(), &all()).unwrap();
+    assert!(report.zero_write);
+    for id in ["doc:outside-relative", "doc:outside-absolute"] {
+        let r = absence(&report, id);
+        assert_eq!(r.source_class, "source_outside_root", "{id}");
+        assert_eq!(r.provenance.source_modified, None, "{id}");
+    }
+    assert_same_tree(&files_before, &tree(dir.path()));
+
+    // Configured roots that leave the scan root: refused before the
+    // database is read, so there is nothing to check afterwards.
+    for bad in ["../outside", "/etc", "crates/../../outside"] {
+        let mut cfg = config();
+        cfg.rust_roots = vec![bad.to_string()];
+        let err = audit_scan(&db, &root, &cfg, &AuditOptions::default()).unwrap_err();
+        let f = failure(&err);
+        assert_eq!(f.stage, "config", "{bad}");
+        assert!(f.final_check.is_none());
+        assert!(!f.diagnostic.contains(bad), "{}", f.diagnostic);
+    }
+
+    // A symlink in a scanned directory that points outside the root: the
+    // scanner would read through it, so the audit stops, and the final
+    // check still runs and shows nothing changed.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&outside, root.join("docs/escape")).unwrap();
+        let files_before = tree(dir.path());
+        let err = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap_err();
+        let f = failure(&err);
+        assert_eq!(f.stage, "confinement");
+        let check = f.final_check.as_ref().expect("final check ran");
+        assert!(check.zero_write && check.db_unchanged && check.input_boundary.unchanged);
+        assert_eq!(check.input_boundary.symlinks_leaving_root.len(), 1);
+        assert!(check.input_boundary.symlinks_leaving_root[0].starts_with("path:"));
+        let shown = format!("{err:#}");
+        for leak in ["escape", "secret", outside.to_str().unwrap()] {
+            assert!(!shown.contains(leak), "{shown}");
+        }
+        assert_same_tree(&files_before, &tree(dir.path()));
+    }
+}
+
+/// Malformed and unreadable inputs, all synthetic. A database SQLite cannot
+/// read stops the audit with a final check and no report; a malformed
+/// sidecar or property is read without changing anything; an unreadable
+/// source is never reported as a confirmed absence.
+#[test]
+fn malformed_and_unreadable_inputs_fail_closed_and_change_nothing() {
+    // 1. Not a database at all.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    fs::write(
+        &db,
+        b"this is not an SQLite database, just synthetic bytes\n",
+    )
+    .unwrap();
+    let files_before = tree(dir.path());
+    let err = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap_err();
+    let f = failure(&err);
+    assert_eq!(f.stage, "snapshot", "{err:#}");
+    assert!(
+        f.diagnostic.starts_with("sqlite NotADatabase"),
+        "{}",
+        f.diagnostic
+    );
+    let check = f.final_check.as_ref().expect("final check ran");
+    assert!(check.zero_write);
+    assert_same_tree(&files_before, &tree(dir.path()));
+
+    // 2. A database cut short part-way through.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let bytes = fs::read(&db).unwrap();
+    fs::write(&db, &bytes[..bytes.len() / 2]).unwrap();
+    let files_before = tree(dir.path());
+    match audit_scan(&db, &root, &config(), &AuditOptions::default()) {
+        Err(err) => {
+            let f = failure(&err);
+            assert!(f.diagnostic.starts_with("sqlite "), "{}", f.diagnostic);
+            assert!(f.final_check.as_ref().expect("final check ran").zero_write);
+        }
+        Ok(report) => assert!(report.zero_write),
+    }
+    assert_same_tree(&files_before, &tree(dir.path()));
+
+    // 3. A malformed -wal next to a good database, and a property column that
+    //    is not JSON. SQLite ignores a -wal whose header does not check out;
+    //    the real one stays byte-identical.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    add_doc_node(
+        &db,
+        "doc:bad-json",
+        "docs/proposals/bad-json.md",
+        "{not json",
+    );
+    let mut wal = db.as_os_str().to_owned();
+    wal.push("-wal");
+    fs::write(&wal, vec![0xA5u8; 4096]).unwrap();
+    let before = fingerprint_db(&db).unwrap();
+    let files_before = tree(dir.path());
+    let report = audit_scan(&db, &root, &config(), &all()).unwrap();
+    assert!(report.zero_write);
+    assert_eq!(
+        report.snapshot.wal_sha256.as_deref(),
+        Some(before.wal.sha256.as_str())
+    );
+    assert_eq!(
+        absence(&report, "doc:bad-json").source_class,
+        "source_missing"
+    );
+    assert_eq!(fingerprint_db(&db).unwrap(), before);
+    assert_same_tree(&files_before, &tree(dir.path()));
+
+    // 4. Unreadable sources: a path through a regular file (unreadable for
+    //    everyone) and, where the test is not running as root, a file with
+    //    no read permission. Neither is a confirmed absence.
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    add_doc_node(
+        &db,
+        "doc:through-a-file",
+        "crates/demo/Cargo.toml/inner.md",
+        "{}",
+    );
+    #[cfg(unix)]
+    let locked = {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("docs/proposals/locked.md");
+        write(&root, "docs/proposals/locked.md", "# Locked\n");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        add_doc_node(&db, "doc:locked", "docs/proposals/locked.md", "{}");
+        // Root reads through any permission, so only check it otherwise.
+        fs::File::open(&path).is_err()
+    };
+    let files_before = tree(dir.path());
+    let report = audit_scan(&db, &root, &config(), &all()).unwrap();
+    assert!(report.zero_write);
+    assert_eq!(
+        absence(&report, "doc:through-a-file").source_class,
+        "source_unreadable"
+    );
+    #[cfg(unix)]
+    if locked {
+        assert_eq!(
+            absence(&report, "doc:locked").source_class,
+            "source_unreadable"
+        );
+    }
+    assert!(report.counts.removed_source_unreadable + report.counts.flagged_missing > 0);
+    assert_same_tree(&files_before, &tree(dir.path()));
+
+    // 5. An unreadable database file stops the audit before anything is
+    //    read or created.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, db) = seeded(dir.path());
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::File::open(&db).is_err() {
+            let files_before = tree(dir.path());
+            let err = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap_err();
+            let f = failure(&err);
+            assert_eq!(f.stage, "fingerprint");
+            assert!(
+                f.diagnostic.starts_with("io PermissionDenied"),
+                "{}",
+                f.diagnostic
+            );
+            assert!(f.final_check.is_none());
+            assert_same_tree(&files_before, &tree(dir.path()));
+        }
+        fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+}
+
+/// Shared evidence: by default no record id, property name, path, agent or
+/// error text appears in the report, only salted tokens that match within
+/// the report and not across reports. The source commit is kept.
+#[test]
+fn shared_evidence_redacts_identifiers_paths_and_diagnostics() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+
+    let report = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap();
+    assert!(report.redaction.identifiers && report.redaction.values);
+    let json = serde_json::to_string(&report).unwrap();
+    for leak in [
+        dir.path().to_str().unwrap(),
+        "graph.db",
+        "demo",
+        "felix",
+        "owner_note",
+        "audit-demo",
+        "lib.rs",
+    ] {
+        assert!(!json.contains(leak), "report contains {leak:?}");
+    }
+    assert_eq!(report.db_before.main.path, "<db>");
+    assert_eq!(report.source.root, "<root>");
+    assert_eq!(report.source.git_head.as_deref().map(str::len), Some(40));
+    assert!(report.db_before.same_content(&fingerprint_db(&db).unwrap()));
+    for c in &report.field_changes {
+        assert!(
+            c.record.starts_with("id:") || c.record.starts_with("snippet:id:"),
+            "{}",
+            c.record
+        );
+        if let Some(p) = &c.provenance.file_path {
+            assert!(p.starts_with("path:"), "{p}");
+        }
+        if let Some(agent) = c
+            .provenance
+            .last_graph_edit
+            .as_ref()
+            .and_then(|e| e.agent.as_ref())
+        {
+            assert!(agent.starts_with("agent:"), "{agent}");
+        }
+    }
+    for d in &report.dropped_values {
+        assert!(
+            d.field.starts_with("key:") || d.field.starts_with('@'),
+            "{}",
+            d.field
+        );
+    }
+
+    // Tokens are consistent within a report...
+    let shown = audit_scan(&db, &root, &config(), &all()).unwrap();
+    assert_eq!(report.counts.field_changes, shown.counts.field_changes);
+    let mut records: Vec<&str> = report
+        .field_changes
+        .iter()
+        .map(|c| c.record.as_str())
+        .collect();
+    let mut shown_records: Vec<&str> = shown
+        .field_changes
+        .iter()
+        .map(|c| c.record.as_str())
+        .collect();
+    records.dedup();
+    shown_records.dedup();
+    assert_eq!(records.len(), shown_records.len());
+    // ...and not across reports.
+    let again = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap();
+    assert_ne!(
+        report.field_changes[0].record, again.field_changes[0].record,
+        "tokens must be salted per report"
+    );
+}
+
+/// The library's Git calls are read-only whatever the caller's environment
+/// says. Run through the binary, which no longer sets anything itself, with
+/// a stale index, an inherited `GIT_DIR` pointing nowhere and an fsmonitor
+/// hook injected through the environment: plain `git status` would rewrite
+/// the index and run the hook; the audit does neither.
+#[cfg(unix)]
+#[test]
+fn library_git_calls_ignore_a_hostile_environment_and_never_touch_the_index() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    // Same content, new modified time: the index's stat data is now stale.
+    let cargo = root.join("crates/demo/Cargo.toml");
+    let body = fs::read(&cargo).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&cargo, body).unwrap();
+
+    let elsewhere = tempfile::tempdir().unwrap();
+    let marker = elsewhere.path().join("fsmonitor-ran");
+    let hook = elsewhere.path().join("hook.sh");
+    fs::write(
+        &hook,
+        format!("#!/bin/sh\ntouch '{}'\nexit 1\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).unwrap();
+    let hostile = |cmd: &mut Command| {
+        cmd.env_remove("GIT_OPTIONAL_LOCKS")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.fsmonitor")
+            .env("GIT_CONFIG_VALUE_0", &hook);
+    };
+
+    // Precondition, on a copy: plain `git status` in this environment
+    // rewrites the index and runs the hook.
+    let copy = elsewhere.path().join("copy");
+    assert!(Command::new("cp")
+        .arg("-a")
+        .arg(&root)
+        .arg(&copy)
+        .status()
+        .unwrap()
+        .success());
+    let index_before = fs::read(copy.join(".git/index")).unwrap();
+    let mut status = Command::new("git");
+    status.arg("-C").arg(&copy).arg("status");
+    hostile(&mut status);
+    assert!(status.output().unwrap().status.success());
+    assert_ne!(fs::read(copy.join(".git/index")).unwrap(), index_before);
+    assert!(marker.exists(), "precondition: the injected hook runs");
+    fs::remove_file(&marker).unwrap();
+
+    let files_before = tree(dir.path());
+    let out = elsewhere.path().join("report.json");
+    let mut run = Command::new(env!("CARGO_BIN_EXE_scan-audit"));
+    run.arg("--db")
+        .arg(&db)
+        .arg("--root")
+        .arg(&root)
+        .arg("--out")
+        .arg(&out);
+    hostile(&mut run);
+    run.env("GIT_DIR", elsewhere.path().join("no-such-repo"));
+    let result = run.output().unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    assert!(!marker.exists(), "the injected fsmonitor hook ran");
+    assert_same_tree(&files_before, &tree(dir.path()));
+    let report: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&out).unwrap()).unwrap();
+    assert_eq!(report["zero_write"], true);
+    // The inherited GIT_DIR was dropped, so Git read the real repository.
+    assert_eq!(
+        report["source"]["git_head"].as_str().map(str::len),
+        Some(40)
+    );
 }

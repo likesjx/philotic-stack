@@ -5,9 +5,7 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use graph_intelligence::scanner::audit::{
-    audit_scan, check_output_path, write_new_report, AuditOptions,
-};
+use graph_intelligence::scanner::audit::{audit_scan, audit_scan_to_file, AuditOptions};
 use graph_intelligence::scanner::ScanConfig;
 
 #[derive(Parser)]
@@ -32,9 +30,14 @@ struct Args {
     all: bool,
 
     /// Include a 120-character preview of each stored value. By default
-    /// values are reported as kind, length and hash only.
+    /// values are reported as kind, length and a salted hash only.
     #[arg(long)]
     show_values: bool,
+
+    /// Show record ids, property names, paths, agent names and full error
+    /// text. By default they are salted tokens, so the report can be shared.
+    #[arg(long)]
+    show_identifiers: bool,
 
     /// Write the JSON report to this new file instead of stdout. It must not
     /// exist yet and must be outside the scan root, the database's directory
@@ -44,10 +47,6 @@ struct Args {
 }
 
 fn main() -> anyhow::Result<()> {
-    // The scanner's own Git calls must not take optional locks or refresh
-    // the index. Set before any other thread exists.
-    std::env::set_var("GIT_OPTIONAL_LOCKS", "0");
-
     let args = Args::parse();
     let config = ScanConfig {
         rust_roots: vec!["crates".to_string(), "src".to_string()],
@@ -58,21 +57,25 @@ fn main() -> anyhow::Result<()> {
     let options = AuditOptions {
         max_items: if args.all { None } else { Some(200) },
         show_values: args.show_values,
+        show_identifiers: args.show_identifiers,
     };
-    if let Some(out) = &args.out {
-        check_output_path(out, &args.db, &args.root)?;
-    }
-    let report = audit_scan(&args.db, &args.root, &config, &options)?;
-    let json = serde_json::to_string_pretty(&report)?;
-    match &args.out {
-        Some(path) => write_new_report(path, &json)?,
-        None => println!("{json}"),
-    }
+    // Every input check, the read-only Git settings and the final unchanged
+    // check are enforced inside the library; a report only comes back when
+    // nothing changed.
+    let report = match &args.out {
+        Some(out) => audit_scan_to_file(&args.db, &args.root, &config, &options, out)?,
+        None => {
+            let report = audit_scan(&args.db, &args.root, &config, &options)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            report
+        }
+    };
     let c = &report.counts;
     eprintln!(
         "[scan-audit] zero_write={} db_unchanged={} inputs_unchanged={} snapshot_attempts={} \
          changes={} (snippet {}) dropped={} removed={} (missing {}, unreadable {}, present {}, \
-         outside root {}, not file-backed {}) older-source={} values_redacted={} scan_error={}",
+         outside root {}, not file-backed {}) older-source={} identifiers_redacted={} \
+         values_redacted={} scan_error={}",
         report.zero_write,
         report.db_unchanged,
         report.input_boundary.unchanged,
@@ -87,15 +90,9 @@ fn main() -> anyhow::Result<()> {
         c.removed_source_outside_root,
         c.removed_not_file_backed,
         c.older_source_overwrites,
-        report.values_redacted,
+        report.redaction.identifiers,
+        report.redaction.values,
         report.scan_error.is_some(),
     );
-    if !report.zero_write {
-        anyhow::bail!(
-            "an input changed during the audit (see db_before, db_after and input_boundary); \
-             the audit itself never opens an input for writing, so another process may be \
-             writing to it"
-        );
-    }
     Ok(())
 }

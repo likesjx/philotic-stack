@@ -9,37 +9,54 @@
 //!
 //! The inputs are the database file and its sidecars (`-wal`, `-shm`,
 //! `-journal`), the source tree under the scan root, and the repository's Git
-//! metadata. The audit keeps them read-only like this:
+//! metadata. [`audit_scan`] enforces every rule below itself, whoever calls
+//! it:
 //!
-//! 1. **One isolated snapshot.** SQLite never opens the database in place.
-//!    The main file and any `-wal` are copied byte for byte (plain read-only
-//!    file reads) into a private temporary directory, and the copy is
-//!    accepted only if the database, `-wal`, `-shm` and `-journal` are
-//!    identical before and after the copy and the copied bytes hash to the
-//!    same values. Otherwise the copy is retried, and after three attempts
-//!    the audit stops with no report. SQLite then opens the private copy,
-//!    which is loaded once into `:memory:` and deleted. The baseline and the
-//!    copy the scanner works on are both made from that one snapshot, so they
-//!    cannot drift apart. No lock, `-shm` or `-wal` is ever created next to
-//!    the real database.
-//! 2. **Read-only Git.** The audit's own Git calls pass `--no-optional-locks`
-//!    and turn off fsmonitor, so `git status` cannot refresh the index. The
-//!    `scan-audit` binary also sets `GIT_OPTIONAL_LOCKS=0` for the scanner's
-//!    Git calls.
-//! 3. **Source-root confinement.** A stored `file_path` is only read when it
-//!    resolves inside the scan root, after following symlinks. Paths with
+//! 1. **Confinement before reading.** The scan configuration's roots must be
+//!    relative paths that stay inside the scan root, and the audit refuses to
+//!    run when any symlink under the scan root points outside it, because the
+//!    scanner could read through it. A stored `file_path` is only read when
+//!    it resolves inside the scan root, after following symlinks; paths with
 //!    `..`, absolute paths elsewhere and symlinks that leave the root are
-//!    classed `outside_root` and not read. Symlinks in the root that point
-//!    outside it are listed in the report.
-//! 4. **Evidence.** The database and sidecars are fingerprinted (size and
-//!    sha256), and the source tree plus every Git directory is listed (path,
-//!    kind, size, modified time, and sha256 for files up to 4 MiB outside
-//!    `objects/`), before and after. `zero_write` is true only if both match.
+//!    classed `outside_root` and not read.
+//! 2. **One isolated snapshot.** SQLite never opens the database in place.
+//!    The main file and any `-wal` are copied byte for byte (plain read-only
+//!    file reads) into a private temporary directory outside every input,
+//!    and the copy is accepted only if the database, `-wal`, `-shm` and
+//!    `-journal` are identical before and after the copy and the copied bytes
+//!    hash to the same values. Otherwise the copy is retried, and after three
+//!    attempts the audit stops with no report. SQLite then opens the private
+//!    copy, which is loaded once into `:memory:` and deleted. The baseline and
+//!    the copy the scanner works on are both made from that one snapshot.
+//! 3. **Read-only Git.** Every Git call, the scanner's and the audit's, goes
+//!    through one command builder that drops inherited `GIT_*` variables and
+//!    passes `--no-optional-locks`, `GIT_OPTIONAL_LOCKS=0` and
+//!    `core.fsmonitor=false`, so no call can refresh the index or start a
+//!    hook.
+//! 4. **A final check on every path out.** The database and sidecars are
+//!    fingerprinted (size and sha256), and the source tree plus every Git
+//!    directory is listed (path, kind, size, modified time, and sha256 for
+//!    files up to 4 MiB outside `objects/`), before the audit and again after
+//!    it, whether it finished, failed part-way or panicked. A report is
+//!    returned only when everything matches. Any other outcome is an
+//!    [`AuditFailure`] that carries the stage it stopped at and the final
+//!    check's result.
 //!
-//! The report is written by the caller. The `scan-audit` binary only writes
-//! it to stdout or to a new file outside every input. Stored values are
-//! redacted by default: each value is reported as its JSON kind, length and
-//! a short hash. `show_values` adds a 120-character preview.
+//! A report file is only written by [`write_new_report`] or
+//! [`audit_scan_to_file`], which refuse an existing path or one inside any
+//! input and create the file owner-only.
+//!
+//! ## Redaction
+//!
+//! By default a report is safe to share as evidence. Record ids, property
+//! names, paths, agent names and error text are replaced by tokens (a kind
+//! prefix and 12 hex digits of a sha256 salted with a random value made for
+//! that report and never stored), and values by their JSON kind, length and
+//! a salted hash. Equal tokens within one report mean equal inputs; tokens
+//! cannot be matched across reports or reversed by guessing. Errors keep only
+//! their class (`sqlite NotADatabase`, `io PermissionDenied`) or one of the
+//! audit's own path-free messages. `show_identifiers` and `show_values` turn
+//! this off for a local review.
 //!
 //! Nothing here is wired into the graph server, MCP or REST: normal graph
 //! reads and writes are untouched.
@@ -63,11 +80,13 @@
 //!   non-scan graph edit is newer than the source file's modified time. These
 //!   are observations to review, not authority: see [`EVIDENCE_NOTE`].
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::io::{Read, Write};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -76,7 +95,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{full_scan, ScanConfig};
+use super::{full_scan, read_only_git, ScanConfig};
 use crate::engine::GraphEngine;
 
 /// What the time and attribution fields in a report can and cannot show.
@@ -85,6 +104,14 @@ last_graph_edit is the latest logged non-scan mutation on the record. Both are o
 not authority: a checkout or copy resets modified times, and edits made without a mutation \
 record are not seen. graph_edit_newer_than_source and older_source_overwrites mark records to \
 review, not proof that a scan would overwrite newer work.";
+
+/// How redacted tokens in a report are made.
+pub const REDACTION_NOTE: &str = "Redacted identifiers, property names, paths, agents and \
+diagnostics are a kind prefix and 12 hex digits of a sha256 salted with a random value made \
+for this report and not stored; value hashes are salted the same way. Equal tokens in one \
+report mean equal inputs. Tokens cannot be matched across reports or reversed by guessing. \
+Node kinds, edge relations, snippet field names, timestamps, counts, database content hashes \
+and the source commit are kept.";
 
 /// Attempts at a consistent snapshot before the audit gives up.
 pub const SNAPSHOT_ATTEMPTS: u32 = 3;
@@ -99,8 +126,11 @@ pub struct AuditOptions {
     /// Maximum entries kept in each list of the report. `None` keeps all.
     pub max_items: Option<usize>,
     /// Include a 120-character preview of each stored value. Off by default:
-    /// values are reported as kind, length and hash only.
+    /// values are reported as kind, length and salted hash only.
     pub show_values: bool,
+    /// Show record ids, property names, paths, agent names and full error
+    /// text. Off by default: they are reported as salted tokens.
+    pub show_identifiers: bool,
 }
 
 impl Default for AuditOptions {
@@ -108,6 +138,7 @@ impl Default for AuditOptions {
         Self {
             max_items: Some(200),
             show_values: false,
+            show_identifiers: false,
         }
     }
 }
@@ -127,6 +158,20 @@ pub struct DbFingerprint {
     pub wal: FileFingerprint,
     pub shm: FileFingerprint,
     pub journal: FileFingerprint,
+}
+
+impl DbFingerprint {
+    /// True when both describe the same bytes, whatever the paths are
+    /// labelled as.
+    pub fn same_content(&self, other: &DbFingerprint) -> bool {
+        let same = |a: &FileFingerprint, b: &FileFingerprint| {
+            a.exists == b.exists && a.bytes == b.bytes && a.sha256 == b.sha256
+        };
+        same(&self.main, &other.main)
+            && same(&self.wal, &other.wal)
+            && same(&self.shm, &other.shm)
+            && same(&self.journal, &other.journal)
+    }
 }
 
 /// The one snapshot the audit read.
@@ -152,8 +197,73 @@ pub struct InputBoundary {
     /// Git directories outside the root that were listed too (a linked
     /// worktree's shared `.git`).
     pub git_dirs: Vec<String>,
-    /// Symlinks under the root whose target is outside it.
+    /// Symlinks under the root whose target is outside it. The audit does not
+    /// run while there are any.
     pub symlinks_leaving_root: Vec<String>,
+}
+
+/// The check run after the audit on every path out: finished, failed or
+/// panicked.
+#[derive(Debug, Clone, Serialize)]
+pub struct FinalCheck {
+    /// The database, its sidecars, the source tree and Git metadata are all
+    /// unchanged.
+    pub zero_write: bool,
+    /// The database and its sidecars are byte-identical before and after.
+    pub db_unchanged: bool,
+    pub db_before: DbFingerprint,
+    pub db_after: DbFingerprint,
+    pub input_boundary: InputBoundary,
+}
+
+/// Why an audit returned no report. Reached through
+/// `anyhow::Error::downcast_ref::<AuditFailure>()`.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditFailure {
+    /// `config`, `fingerprint`, `manifest`, `confinement`, `snapshot`,
+    /// `load`, `scan`, `read`, `source` or `final_check`.
+    pub stage: &'static str,
+    /// What went wrong, redacted unless `show_identifiers` was set.
+    pub diagnostic: String,
+    /// The final check, when the audit got far enough to need one and the
+    /// check itself could run.
+    pub final_check: Option<FinalCheck>,
+    /// Why the final check could not run, when it could not.
+    pub final_check_error: Option<String>,
+}
+
+impl fmt::Display for AuditFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "scan audit stopped at {}: {}. ",
+            self.stage, self.diagnostic
+        )?;
+        match (&self.final_check, &self.final_check_error) {
+            (Some(c), _) => write!(
+                f,
+                "Final input check: database and sidecars unchanged: {}; source tree and Git \
+                 unchanged: {}.",
+                c.db_unchanged, c.input_boundary.unchanged
+            ),
+            (None, Some(e)) => write!(f, "The final input check could not run: {e}."),
+            (None, None) => write!(
+                f,
+                "It stopped before reading the database's content or listing the source tree."
+            ),
+        }
+    }
+}
+
+impl std::error::Error for AuditFailure {}
+
+/// What a report hides.
+#[derive(Debug, Clone, Serialize)]
+pub struct RedactionInfo {
+    pub identifiers: bool,
+    pub values: bool,
+    pub diagnostics: bool,
+    pub note: &'static str,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -195,7 +305,8 @@ pub struct ValuePreview {
     pub kind: &'static str,
     /// Length in characters of the value as text.
     pub chars: usize,
-    pub sha256_16: String,
+    /// 16 hex digits of the value's sha256, salted per report.
+    pub hash: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
 }
@@ -255,9 +366,9 @@ pub struct AuditCounts {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ScanAuditReport {
-    /// True only if the database and every sidecar are byte-identical before
-    /// and after the audit, and the source tree and Git metadata are
-    /// unchanged.
+    /// Always true in a returned report: the database, every sidecar, the
+    /// source tree and Git metadata were unchanged. Any other outcome is an
+    /// [`AuditFailure`] instead of a report.
     pub zero_write: bool,
     /// The database and its sidecars are byte-identical before and after.
     pub db_unchanged: bool,
@@ -266,11 +377,11 @@ pub struct ScanAuditReport {
     pub snapshot: SnapshotInfo,
     pub input_boundary: InputBoundary,
     pub source: SourceInfo,
-    /// True when stored values are reported as kind, length and hash only.
-    pub values_redacted: bool,
+    pub redaction: RedactionInfo,
     pub evidence_note: &'static str,
     /// Set when the scanner failed part-way on the copy. The changes listed
-    /// are what it had done to the copy by then.
+    /// are what it had done to the copy by then. Redacted to its class unless
+    /// `show_identifiers` was set.
     pub scan_error: Option<String>,
     pub counts: AuditCounts,
     pub field_changes: Vec<FieldChange>,
@@ -290,61 +401,423 @@ pub struct ScanAuditReport {
     pub truncated: bool,
 }
 
+// ── Audit ──
+
 /// Run the scanner against an in-memory snapshot of `db_path` and report what
-/// it would change. Never writes to the database, its sidecars, the source
-/// tree or Git metadata, and writes no file of its own outside a private
-/// temporary directory that is removed before it returns.
+/// it would change.
+///
+/// Never writes to the database, its sidecars, the source tree or Git
+/// metadata, and writes no file of its own outside a private temporary
+/// directory that is removed before it returns. Every rule in the module
+/// documentation is enforced here, not by the caller: the configuration and
+/// symlinks are checked before the database is read, every Git call is
+/// read-only, and the inputs are checked again on every path out. A report
+/// is returned only when that final check shows nothing changed; otherwise
+/// the error is an [`AuditFailure`].
 pub fn audit_scan(
     db_path: &Path,
     root: &Path,
     config: &ScanConfig,
     options: &AuditOptions,
 ) -> Result<ScanAuditReport> {
-    let db_before = fingerprint_db(db_path)?;
-    if !db_before.main.exists {
-        anyhow::bail!("graph database not found: {}", db_path.display());
-    }
-    let boundary_before = input_manifest(root)?;
-    let keep_apart = input_dirs(db_path, root)?;
-
-    let (snapshot, snapshot_info) = snapshot_database_with(db_path, &keep_apart, &mut |_| {})?;
-    let (baseline, scan_error, after) = {
-        // Baseline and working copy both come from the one snapshot. Both get
-        // the same schema pass, so a migration the engine would run shows up
-        // on neither side of the diff.
-        let baseline = GraphEngine::from_connection(copy_to_memory(&snapshot)?)?;
-        let mut work = GraphEngine::from_connection(copy_to_memory(&snapshot)?)?;
-        drop(snapshot);
-        let scan_error = full_scan(root, config, &mut work)
-            .err()
-            .map(|e| format!("{e:#}"));
-        let before = Snapshot::read(baseline.connection())?;
-        let after = Snapshot::read(work.connection())?;
-        (before, scan_error, after)
+    let redact = Redactor::new(options);
+    let early = |stage: &'static str, err: anyhow::Error| -> anyhow::Error {
+        AuditFailure {
+            stage,
+            diagnostic: redact.diagnostic(&err),
+            final_check: None,
+            final_check_error: None,
+        }
+        .into()
     };
 
-    let source = source_info(root);
-    let boundary_after = input_manifest(root)?;
-    let db_after = fingerprint_db(db_path)?;
-    let db_unchanged = db_before == db_after;
-    let input_boundary = boundary_before.compare(&boundary_after);
-    let zero_write = db_unchanged && input_boundary.unchanged;
+    check_config(root, config).map_err(|e| early("config", e))?;
+    let db_before = fingerprint_db(db_path).map_err(|e| early("fingerprint", e))?;
+    if !db_before.main.exists {
+        return Err(early(
+            "fingerprint",
+            refusal(
+                "graph database not found",
+                format!("graph database not found: {}", db_path.display()),
+            ),
+        ));
+    }
+    let manifest_before = input_manifest(root).map_err(|e| early("manifest", e))?;
 
-    let mut builder = ReportBuilder::new(root, config, &baseline, options.show_values);
-    builder.diff(&baseline, &after);
+    // From here on every path out, error or panic included, runs the final
+    // check before returning.
+    let stage = Cell::new("confinement");
+    let work = catch_unwind(AssertUnwindSafe(|| {
+        run_on_snapshot(db_path, root, config, &manifest_before, &stage)
+    }))
+    .unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(refusal("panicked", format!("panicked: {message}")))
+    });
+    let check = final_check(db_path, root, &db_before, &manifest_before, &redact);
+
+    let (work, check) = match (work, check) {
+        (Ok(work), Ok(check)) => (work, check),
+        (Err(e), check) => {
+            let (final_check, final_check_error) = match check {
+                Ok(c) => (Some(c), None),
+                Err(ce) => (None, Some(redact.diagnostic(&ce))),
+            };
+            return Err(AuditFailure {
+                stage: stage.get(),
+                diagnostic: redact.diagnostic(&e),
+                final_check,
+                final_check_error,
+            }
+            .into());
+        }
+        (Ok(_), Err(ce)) => {
+            let diagnostic = redact.diagnostic(&ce);
+            return Err(AuditFailure {
+                stage: "final_check",
+                diagnostic: diagnostic.clone(),
+                final_check: None,
+                final_check_error: Some(diagnostic),
+            }
+            .into());
+        }
+    };
+    if !check.zero_write {
+        return Err(AuditFailure {
+            stage: "final_check",
+            diagnostic: "an input changed during the audit; the audit opens no input for \
+                         writing, so another process may have written to it"
+                .to_string(),
+            final_check: Some(check),
+            final_check_error: None,
+        }
+        .into());
+    }
+
+    let mut builder = ReportBuilder::new(root, config, &work.before, &redact);
+    builder.diff(&work.before, &work.after);
     Ok(builder.finish(
         ReportHead {
-            zero_write,
-            db_unchanged,
-            db_before,
-            db_after,
-            snapshot: snapshot_info,
-            input_boundary,
-            source,
-            scan_error,
+            check,
+            snapshot: work.snapshot,
+            source: redact.source(work.source),
+            scan_error: work.scan_error.as_ref().map(|e| redact.diagnostic(e)),
         },
         options,
     ))
+}
+
+/// Check the output path, run the audit, then write its report to that new
+/// file. The path is checked before any input is read.
+pub fn audit_scan_to_file(
+    db_path: &Path,
+    root: &Path,
+    config: &ScanConfig,
+    options: &AuditOptions,
+    out: &Path,
+) -> Result<ScanAuditReport> {
+    check_output_path(out, db_path, root)?;
+    let report = audit_scan(db_path, root, config, options)?;
+    write_new_report(out, db_path, root, &serde_json::to_string_pretty(&report)?)?;
+    Ok(report)
+}
+
+struct Work {
+    snapshot: SnapshotInfo,
+    before: Snapshot,
+    after: Snapshot,
+    scan_error: Option<anyhow::Error>,
+    source: SourceInfo,
+}
+
+/// Everything between the first and the final check. `stage` names the step
+/// in progress, so a failure or panic can say where it stopped.
+fn run_on_snapshot(
+    db_path: &Path,
+    root: &Path,
+    config: &ScanConfig,
+    manifest: &InputManifest,
+    stage: &Cell<&'static str>,
+) -> Result<Work> {
+    stage.set("confinement");
+    let leaving = manifest.symlinks_leaving_root();
+    if !leaving.is_empty() {
+        return Err(refusal(
+            "a symlink under the scan root points outside it, and the scanner could read \
+             through it, so the audit does not run",
+            format!(
+                "symlinks under the scan root point outside it: {}",
+                leaving.join(", ")
+            ),
+        ));
+    }
+
+    stage.set("snapshot");
+    let keep_apart = input_dirs(db_path, root)?;
+    let (snapshot, snapshot_info) = snapshot_database_with(db_path, &keep_apart, &mut |_| {})?;
+
+    // Baseline and working copy both come from the one snapshot. Both get the
+    // same schema pass, so a migration the engine would run shows up on
+    // neither side of the diff.
+    stage.set("load");
+    let baseline = GraphEngine::from_connection(copy_to_memory(&snapshot)?)?;
+    let mut work = GraphEngine::from_connection(copy_to_memory(&snapshot)?)?;
+    drop(snapshot);
+
+    stage.set("scan");
+    let scan_error = full_scan(root, config, &mut work).err();
+
+    stage.set("read");
+    let before = Snapshot::read(baseline.connection())?;
+    let after = Snapshot::read(work.connection())?;
+
+    stage.set("source");
+    let source = source_info(root);
+    Ok(Work {
+        snapshot: snapshot_info,
+        before,
+        after,
+        scan_error,
+        source,
+    })
+}
+
+fn final_check(
+    db_path: &Path,
+    root: &Path,
+    db_before: &DbFingerprint,
+    manifest_before: &InputManifest,
+    redact: &Redactor,
+) -> Result<FinalCheck> {
+    let manifest_after = input_manifest(root)?;
+    let db_after = fingerprint_db(db_path)?;
+    let db_unchanged = *db_before == db_after;
+    let input_boundary = manifest_before.compare(&manifest_after, redact);
+    Ok(FinalCheck {
+        zero_write: db_unchanged && input_boundary.unchanged,
+        db_unchanged,
+        db_before: redact.db(db_before),
+        db_after: redact.db(&db_after),
+        input_boundary,
+    })
+}
+
+/// The scan configuration's roots must be relative and stay inside the scan
+/// root, symlinks included.
+fn check_config(root: &Path, config: &ScanConfig) -> Result<()> {
+    let root_real = root
+        .canonicalize()
+        .with_context(|| format!("scan root {}", root.display()))?;
+    let roots = config
+        .rust_roots
+        .iter()
+        .chain(config.doc_roots.iter())
+        .chain(std::iter::once(&config.git_repo));
+    for configured in roots {
+        let rel = Path::new(configured);
+        let escapes = rel.is_absolute()
+            || rel.components().any(|c| matches!(c, Component::ParentDir))
+            || root_real
+                .join(rel)
+                .canonicalize()
+                .is_ok_and(|real| !real.starts_with(&root_real));
+        if escapes {
+            return Err(refusal(
+                "a configured scan root is outside the scan root",
+                format!("configured scan root {configured} is outside the scan root"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+// ── Errors and redaction ──
+
+/// One of the audit's own messages, with no path or identifier in it, so it
+/// is kept when diagnostics are redacted.
+#[derive(Debug)]
+struct PlainMessage(String);
+
+impl fmt::Display for PlainMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PlainMessage {}
+
+/// An error whose full text is `detail` and whose redacted text is `plain`.
+fn refusal(plain: &str, detail: String) -> anyhow::Error {
+    if plain == detail {
+        anyhow::Error::new(PlainMessage(detail))
+    } else {
+        anyhow::Error::new(PlainMessage(plain.to_string())).context(detail)
+    }
+}
+
+/// Turns identifiers, paths, agent names, values and error text into salted
+/// tokens unless the options ask to show them.
+struct Redactor {
+    salt: [u8; 16],
+    identifiers: bool,
+    values: bool,
+}
+
+impl Redactor {
+    fn new(options: &AuditOptions) -> Self {
+        Self {
+            salt: *uuid::Uuid::new_v4().as_bytes(),
+            identifiers: !options.show_identifiers,
+            values: !options.show_values,
+        }
+    }
+
+    fn salted(&self, kind: &str, text: &str) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(self.salt);
+        hasher.update(kind.as_bytes());
+        hasher.update([0]);
+        hasher.update(text.as_bytes());
+        hex::encode(hasher.finalize())
+    }
+
+    fn token(&self, kind: &str, text: &str) -> String {
+        if self.identifiers {
+            format!("{kind}:{}", &self.salted(kind, text)[..12])
+        } else {
+            text.to_string()
+        }
+    }
+
+    fn id(&self, id: &str) -> String {
+        self.token("id", id)
+    }
+
+    fn path(&self, path: &str) -> String {
+        self.token("path", path)
+    }
+
+    /// Column (`@name`) and snippet field names are schema and kept;
+    /// property names can carry identifiers and are tokens.
+    fn field(&self, field: &str) -> String {
+        if field.starts_with('@') || SNIPPET_FIELDS.contains(&field) {
+            field.to_string()
+        } else {
+            self.token("key", field)
+        }
+    }
+
+    fn edge(&self, key: &EdgeKey) -> String {
+        format!("{} -{}-> {}", self.id(&key.0), key.2, self.id(&key.1))
+    }
+
+    fn snippet(&self, id: &str) -> String {
+        format!("snippet:{}", self.id(id))
+    }
+
+    fn db(&self, fp: &DbFingerprint) -> DbFingerprint {
+        if !self.identifiers {
+            return fp.clone();
+        }
+        let label = |f: &FileFingerprint, name: &str| FileFingerprint {
+            path: name.to_string(),
+            ..f.clone()
+        };
+        DbFingerprint {
+            main: label(&fp.main, "<db>"),
+            wal: label(&fp.wal, "<db>-wal"),
+            shm: label(&fp.shm, "<db>-shm"),
+            journal: label(&fp.journal, "<db>-journal"),
+        }
+    }
+
+    fn source(&self, source: SourceInfo) -> SourceInfo {
+        SourceInfo {
+            root: if self.identifiers {
+                "<root>".to_string()
+            } else {
+                source.root
+            },
+            ..source
+        }
+    }
+
+    fn edit(&self, edit: &GraphEdit) -> GraphEdit {
+        GraphEdit {
+            timestamp: edit.timestamp.clone(),
+            action: edit.action.clone(),
+            agent: edit.agent.as_deref().map(|a| self.token("agent", a)),
+        }
+    }
+
+    /// Full error text when identifiers are shown. Otherwise the audit's own
+    /// path-free message if it has one, or the error's class, plus a token.
+    fn diagnostic(&self, err: &anyhow::Error) -> String {
+        let full = format!("{err:#}");
+        if !self.identifiers {
+            return full;
+        }
+        let class = err
+            .chain()
+            .find_map(|cause| {
+                if let Some(m) = cause.downcast_ref::<PlainMessage>() {
+                    return Some(m.0.clone());
+                }
+                if let Some(e) = cause.downcast_ref::<rusqlite::Error>() {
+                    return Some(match e.sqlite_error_code() {
+                        Some(code) => format!("sqlite {code:?}"),
+                        None => "sqlite error".to_string(),
+                    });
+                }
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .map(|e| format!("io {:?}", e.kind()))
+            })
+            .unwrap_or_else(|| "error".to_string());
+        format!("{class} [{}]", self.token("diag", &full))
+    }
+
+    fn value(&self, v: &Value) -> ValuePreview {
+        let kind = match v {
+            Value::Null => "null",
+            Value::Bool(_) => "bool",
+            Value::Number(_) => "number",
+            Value::String(_) => "string",
+            Value::Array(_) => "array",
+            Value::Object(_) => "object",
+        };
+        let text = match v {
+            Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let chars = text.chars().count();
+        let preview = (!self.values).then(|| {
+            let mut p: String = text.chars().take(120).collect();
+            if chars > 120 {
+                p.push('…');
+            }
+            p
+        });
+        ValuePreview {
+            kind,
+            chars,
+            hash: self.salted("value", &text)[..16].to_string(),
+            preview,
+        }
+    }
+
+    fn info(&self) -> RedactionInfo {
+        RedactionInfo {
+            identifiers: self.identifiers,
+            values: self.values,
+            diagnostics: self.identifiers,
+            note: REDACTION_NOTE,
+        }
+    }
 }
 
 // ── Snapshot ──
@@ -371,7 +844,10 @@ pub fn snapshot_database_with(
     for attempt in 1..=SNAPSHOT_ATTEMPTS {
         let before = fingerprint_db(db_path)?;
         if !before.main.exists {
-            anyhow::bail!("graph database not found: {}", db_path.display());
+            return Err(refusal(
+                "graph database not found",
+                format!("graph database not found: {}", db_path.display()),
+            ));
         }
         if before.journal.exists {
             between(attempt);
@@ -383,11 +859,14 @@ pub fn snapshot_database_with(
             .context("create private snapshot directory")?;
         let dir_real = dir.path().canonicalize()?;
         if let Some(input) = keep_apart.iter().find(|p| dir_real.starts_with(p)) {
-            anyhow::bail!(
-                "the temporary directory {} is inside input {}; set TMPDIR elsewhere",
-                dir_real.display(),
-                input.display()
-            );
+            return Err(refusal(
+                "the private temporary directory is inside an input; set TMPDIR elsewhere",
+                format!(
+                    "the temporary directory {} is inside input {}; set TMPDIR elsewhere",
+                    dir_real.display(),
+                    input.display()
+                ),
+            ));
         }
         let copy = dir.path().join("snapshot.db");
         let main_sha = copy_hashing(db_path, &copy)?;
@@ -421,10 +900,11 @@ pub fn snapshot_database_with(
             },
         ));
     }
-    anyhow::bail!(
+    let message = format!(
         "the database changed while it was being copied ({SNAPSHOT_ATTEMPTS} attempts); \
          no consistent snapshot, so no report"
-    )
+    );
+    Err(refusal(&message, message.clone()))
 }
 
 fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -512,11 +992,10 @@ fn fingerprint_file(path: &Path) -> Result<FileFingerprint> {
 
 /// Run a read-only Git query in `root`.
 fn git_query(root: &Path, args: &[&str]) -> Option<String> {
-    Command::new("git")
-        .args(["--no-optional-locks", "-c", "core.fsmonitor=false", "-C"])
+    read_only_git()
+        .arg("-C")
         .arg(root)
         .args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .ok()
         .filter(|o| o.status.success())
@@ -572,10 +1051,13 @@ pub fn input_dirs(db_path: &Path, root: &Path) -> Result<Vec<PathBuf>> {
 /// Refuse a report path that already exists or sits inside any input.
 pub fn check_output_path(out: &Path, db_path: &Path, root: &Path) -> Result<()> {
     if fs::symlink_metadata(out).is_ok() {
-        anyhow::bail!(
-            "{} already exists; the report is only written to a new file",
-            out.display()
-        );
+        return Err(refusal(
+            "the report path already exists; the report is only written to a new file",
+            format!(
+                "{} already exists; the report is only written to a new file",
+                out.display()
+            ),
+        ));
     }
     let parent = match out.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
@@ -586,19 +1068,24 @@ pub fn check_output_path(out: &Path, db_path: &Path, root: &Path) -> Result<()> 
         .with_context(|| format!("report directory {}", parent.display()))?;
     for input in input_dirs(db_path, root)? {
         if parent.starts_with(&input) {
-            anyhow::bail!(
-                "the report must be written outside every input: {} is inside {}",
-                out.display(),
-                input.display()
-            );
+            return Err(refusal(
+                "the report must be written outside every input",
+                format!(
+                    "the report must be written outside every input: {} is inside {}",
+                    out.display(),
+                    input.display()
+                ),
+            ));
         }
     }
     Ok(())
 }
 
-/// Write the report to a new file (never overwriting), readable only by the
-/// owner where the platform supports it.
-pub fn write_new_report(out: &Path, contents: &str) -> Result<()> {
+/// Write the report to a new file (never overwriting) outside every input,
+/// readable only by the owner where the platform supports it. The path is
+/// checked with [`check_output_path`] first.
+pub fn write_new_report(out: &Path, db_path: &Path, root: &Path, contents: &str) -> Result<()> {
+    check_output_path(out, db_path, root)?;
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -665,10 +1152,17 @@ impl InputManifest {
         out
     }
 
-    fn compare(&self, after: &InputManifest) -> InputBoundary {
+    fn compare(&self, after: &InputManifest, redact: &Redactor) -> InputBoundary {
         let mut changed = self.changed(after);
         let unchanged = changed.is_empty();
         changed.truncate(50);
+        let changed = changed
+            .into_iter()
+            .map(|c| match c.split_once(' ') {
+                Some((how, path)) => format!("{how} {}", redact.path(path)),
+                None => redact.path(&c),
+            })
+            .collect();
         InputBoundary {
             unchanged,
             entries_checked: self.entries.len(),
@@ -678,9 +1172,13 @@ impl InputManifest {
             git_dirs: self
                 .git_dirs
                 .iter()
-                .map(|p| p.display().to_string())
+                .map(|p| redact.path(&p.display().to_string()))
                 .collect(),
-            symlinks_leaving_root: self.symlinks_leaving_root.clone(),
+            symlinks_leaving_root: self
+                .symlinks_leaving_root
+                .iter()
+                .map(|p| redact.path(p))
+                .collect(),
         }
     }
 }
@@ -1069,19 +1567,15 @@ impl SourceResolver {
 }
 
 struct ReportHead {
-    zero_write: bool,
-    db_unchanged: bool,
-    db_before: DbFingerprint,
-    db_after: DbFingerprint,
+    check: FinalCheck,
     snapshot: SnapshotInfo,
-    input_boundary: InputBoundary,
     source: SourceInfo,
     scan_error: Option<String>,
 }
 
 struct ReportBuilder<'a> {
     sources: SourceResolver,
-    show_values: bool,
+    redact: &'a Redactor,
     baseline: &'a Snapshot,
     counts: AuditCounts,
     field_changes: Vec<FieldChange>,
@@ -1095,10 +1589,10 @@ struct ReportBuilder<'a> {
 }
 
 impl<'a> ReportBuilder<'a> {
-    fn new(root: &Path, config: &ScanConfig, baseline: &'a Snapshot, show_values: bool) -> Self {
+    fn new(root: &Path, config: &ScanConfig, baseline: &'a Snapshot, redact: &'a Redactor) -> Self {
         Self {
             sources: SourceResolver::new(root, config),
-            show_values,
+            redact,
             baseline,
             counts: AuditCounts::default(),
             field_changes: Vec::new(),
@@ -1112,6 +1606,7 @@ impl<'a> ReportBuilder<'a> {
         }
     }
 
+    /// Provenance of a record, already redacted.
     fn provenance(&mut self, node_id: &str, file_path: Option<&str>) -> Provenance {
         let node = self.baseline.nodes.get(node_id);
         let file_path = file_path
@@ -1122,23 +1617,24 @@ impl<'a> ReportBuilder<'a> {
             Some(p) => self.sources.state(p),
             None => ("not_file_backed".to_string(), None),
         };
-        let last_graph_edit = self.baseline.graph_edits.get(node_id).cloned();
-        let graph_edit_newer_than_source = match (&last_graph_edit, source_modified) {
+        let last_graph_edit = self.baseline.graph_edits.get(node_id);
+        let graph_edit_newer_than_source = match (last_graph_edit, source_modified) {
             (Some(edit), Some(modified)) => {
                 parse_time(&edit.timestamp).is_some_and(|t| t > modified)
             }
             _ => false,
         };
         Provenance {
-            file_path,
+            file_path: file_path.as_deref().map(|p| self.redact.path(p)),
             source_state,
             source_modified: source_modified.map(|t| t.to_rfc3339()),
             graph_updated_at: node.map(|n| n.updated_at.clone()),
-            last_graph_edit,
+            last_graph_edit: last_graph_edit.map(|e| self.redact.edit(e)),
             graph_edit_newer_than_source,
         }
     }
 
+    /// `record` is already redacted; `field` is the stored name.
     fn change(
         &mut self,
         record: &str,
@@ -1147,53 +1643,43 @@ impl<'a> ReportBuilder<'a> {
         after: &Value,
         prov: Provenance,
     ) {
+        let field = self.redact.field(field);
         if prov.graph_edit_newer_than_source {
             self.older_source_overwrites
                 .push(format!("{record} {field}"));
         }
         self.field_changes.push(FieldChange {
             record: record.to_string(),
-            field: field.to_string(),
-            before: preview(before, self.show_values),
-            after: preview(after, self.show_values),
+            field,
+            before: self.redact.value(before),
+            after: self.redact.value(after),
             provenance: prov,
         });
     }
 
     fn drop_value(&mut self, record: &str, field: &str, before: &Value, prov: Provenance) {
+        let field = self.redact.field(field);
         if prov.graph_edit_newer_than_source {
             self.older_source_overwrites
                 .push(format!("{record} {field}"));
         }
         self.dropped_values.push(DroppedValue {
             record: record.to_string(),
-            field: field.to_string(),
-            before: preview(before, self.show_values),
+            field,
+            before: self.redact.value(before),
             provenance: prov,
         });
     }
 
-    fn flag_missing(&mut self, record: &str, prov: Provenance) {
+    fn flag_missing(&mut self, record: &str, kind: &str, prov: Provenance) {
         self.counts.flagged_missing += 1;
-        let kind = if record.contains(" -") {
-            "edge"
-        } else if record.starts_with("snippet:") {
-            "snippet"
-        } else {
-            self.baseline
-                .nodes
-                .get(record)
-                .map(|n| n.kind.as_str())
-                .unwrap_or("node")
-        }
-        .to_string();
         if prov.graph_edit_newer_than_source {
             self.older_source_overwrites
                 .push(format!("{record} (flagged missing)"));
         }
         self.flagged_missing.push(RemovedRecord {
             record: record.to_string(),
-            kind,
+            kind: kind.to_string(),
             source_class: source_class(&prov.source_state).to_string(),
             provenance: prov,
         });
@@ -1228,15 +1714,16 @@ impl<'a> ReportBuilder<'a> {
         ids.sort();
         for id in ids {
             let old = &before.nodes[id];
+            let record = self.redact.id(id);
             let Some(new) = after.nodes.get(id) else {
                 self.counts.nodes_removed += 1;
                 let prov = self.provenance(id, None);
-                self.remove(id, &old.kind, prov);
+                self.remove(&record, &old.kind, prov);
                 continue;
             };
             if old.created_at != new.created_at {
                 self.counts.nodes_recreated += 1;
-                self.recreated_nodes.push(id.clone());
+                self.recreated_nodes.push(record.clone());
             }
             let columns = [
                 (
@@ -1264,15 +1751,15 @@ impl<'a> ReportBuilder<'a> {
                 if a != b {
                     self.counts.field_changes += 1;
                     let prov = self.provenance(id, None);
-                    self.change(id, field, &a, &b, prov);
+                    self.change(&record, field, &a, &b, prov);
                 }
             }
             if old.has_embedding && !new.has_embedding {
                 self.counts.dropped_values += 1;
                 let prov = self.provenance(id, None);
-                self.drop_value(id, "@embedding", &Value::from("<embedding>"), prov);
+                self.drop_value(&record, "@embedding", &Value::from("<embedding>"), prov);
             }
-            self.diff_props(id, id, &old.properties, &new.properties, None);
+            self.diff_props(&record, &old.kind, id, &old.properties, &new.properties);
         }
         let mut created: Vec<&String> = after
             .nodes
@@ -1281,12 +1768,12 @@ impl<'a> ReportBuilder<'a> {
             .collect();
         created.sort();
         self.counts.nodes_created = created.len();
-        self.created_nodes = created.into_iter().cloned().collect();
+        self.created_nodes = created.into_iter().map(|id| self.redact.id(id)).collect();
 
         let mut keys: Vec<&EdgeKey> = before.edges.keys().collect();
         keys.sort();
         for key in keys {
-            let record = format!("{} -{}-> {}", key.0, key.2, key.1);
+            let record = self.redact.edge(key);
             let old = &before.edges[key];
             match after.edges.get(key) {
                 None => {
@@ -1306,25 +1793,24 @@ impl<'a> ReportBuilder<'a> {
                             prov,
                         );
                     }
-                    self.diff_props(&record, &key.0, &old.properties, &new.properties, None);
+                    self.diff_props(&record, "edge", &key.0, &old.properties, &new.properties);
                 }
             }
         }
-        let mut created: Vec<String> = after
+        let mut created: Vec<&EdgeKey> = after
             .edges
             .keys()
             .filter(|k| !before.edges.contains_key(*k))
-            .map(|k| format!("{} -{}-> {}", k.0, k.2, k.1))
             .collect();
         created.sort();
         self.counts.edges_created = created.len();
-        self.created_edges = created;
+        self.created_edges = created.into_iter().map(|k| self.redact.edge(k)).collect();
 
         let mut ids: Vec<&String> = before.snippets.keys().collect();
         ids.sort();
         for id in ids {
             let old = &before.snippets[id];
-            let record = format!("snippet:{id}");
+            let record = self.redact.snippet(id);
             match after.snippets.get(id) {
                 None => {
                     self.counts.snippets_removed += 1;
@@ -1357,14 +1843,8 @@ impl<'a> ReportBuilder<'a> {
             .count();
     }
 
-    fn diff_props(
-        &mut self,
-        record: &str,
-        node_id: &str,
-        old: &Value,
-        new: &Value,
-        file_path: Option<&str>,
-    ) {
+    /// `record` is already redacted; `kind` is the node kind or `edge`.
+    fn diff_props(&mut self, record: &str, kind: &str, node_id: &str, old: &Value, new: &Value) {
         match (old.as_object(), new.as_object()) {
             (Some(a), Some(b)) => {
                 let mut keys: Vec<&String> = a.keys().collect();
@@ -1374,12 +1854,12 @@ impl<'a> ReportBuilder<'a> {
                     match b.get(key) {
                         None => {
                             self.counts.dropped_values += 1;
-                            let prov = self.provenance(node_id, file_path);
+                            let prov = self.provenance(node_id, None);
                             self.drop_value(record, key, before, prov);
                         }
                         Some(after) if after != before => {
                             self.counts.field_changes += 1;
-                            let prov = self.provenance(node_id, file_path);
+                            let prov = self.provenance(node_id, None);
                             self.change(record, key, before, after, prov);
                         }
                         _ => {}
@@ -1389,8 +1869,8 @@ impl<'a> ReportBuilder<'a> {
                 added.sort();
                 for key in added {
                     if key == "source_missing" {
-                        let prov = self.provenance(node_id, file_path);
-                        self.flag_missing(record, prov);
+                        let prov = self.provenance(node_id, None);
+                        self.flag_missing(record, kind, prov);
                     } else {
                         self.counts.values_added += 1;
                     }
@@ -1398,7 +1878,7 @@ impl<'a> ReportBuilder<'a> {
             }
             _ if old != new => {
                 self.counts.field_changes += 1;
-                let prov = self.provenance(node_id, file_path);
+                let prov = self.provenance(node_id, None);
                 self.change(record, "@properties", old, new, prov);
             }
             _ => {}
@@ -1434,14 +1914,14 @@ impl<'a> ReportBuilder<'a> {
         let n = cap(self.created_edges.len());
         self.created_edges.truncate(n);
         ScanAuditReport {
-            zero_write: head.zero_write,
-            db_unchanged: head.db_unchanged,
-            db_before: head.db_before,
-            db_after: head.db_after,
+            zero_write: head.check.zero_write,
+            db_unchanged: head.check.db_unchanged,
+            db_before: head.check.db_before,
+            db_after: head.check.db_after,
             snapshot: head.snapshot,
-            input_boundary: head.input_boundary,
+            input_boundary: head.check.input_boundary,
             source: head.source,
-            values_redacted: !self.show_values,
+            redaction: self.redact.info(),
             evidence_note: EVIDENCE_NOTE,
             scan_error: head.scan_error,
             counts: self.counts,
@@ -1467,35 +1947,5 @@ fn source_class(source_state: &str) -> &'static str {
         "present" => "source_present",
         "outside_root" => "source_outside_root",
         _ => "not_file_backed",
-    }
-}
-
-fn preview(v: &Value, show: bool) -> ValuePreview {
-    let kind = match v {
-        Value::Null => "null",
-        Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    };
-    let text = match v {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    };
-    let chars = text.chars().count();
-    let digest = Sha256::digest(text.as_bytes());
-    let preview = show.then(|| {
-        let mut p: String = text.chars().take(120).collect();
-        if chars > 120 {
-            p.push('…');
-        }
-        p
-    });
-    ValuePreview {
-        kind,
-        chars,
-        sha256_16: hex::encode(&digest[..8]),
-        preview,
     }
 }
