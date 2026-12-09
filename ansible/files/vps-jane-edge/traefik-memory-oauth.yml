@@ -1,0 +1,60 @@
+# PROPOSED, NOT LIVE. Traefik dynamic config for the Memory MCP connector at
+# https://mcp.jaredlikes.com/memory/mcp on vps-jane.
+# Live path once approved: /home/deploy/traefik/dynamic/memory-oauth.yml (file
+# provider, watched; no Traefik restart).
+#
+# Target: the December Memory beta candidate, NOT the retired native-memory
+# pilot (Priti, 2026-12-08: the pilot is retired and contained on purpose).
+# The service below is deliberately UNBOUND: `memory-beta-candidate` has no
+# server URL until Mateo hands over the candidate's exact listener and
+# serversTransport. Until then this file must not be installed; Traefik would
+# report the service as missing. /mcp, /personal/mcp and /native-memory are
+# not touched by this file.
+#
+# membrane-mcp serves only /mcp and /.well-known/oauth-protected-resource[/*],
+# so both routers rewrite the path, as the pilot's routers do. The resource
+# URL and metadata URL the membrane advertises come from its ingress config
+# (oauth.resource, oauth.metadata_url), which must be changed to the /memory
+# values in the same change, or the issuer and Claude will see a mismatch.
+#
+# Rollback: delete this file. Traefik's file provider drops both routers within
+# its watch interval and /memory/mcp returns 404 again; /mcp is unaffected
+# because no router here matches it.
+http:
+  routers:
+    memory-oauth-mcp:
+      rule: "Host(`mcp.jaredlikes.com`) && Path(`/memory/mcp`)"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: letsencrypt
+      middlewares:
+        - memory-oauth-mcp-path
+      service: memory-beta-candidate@file
+
+    memory-oauth-discovery:
+      rule: "Host(`mcp.jaredlikes.com`) && Path(`/.well-known/oauth-protected-resource/memory/mcp`)"
+      entryPoints:
+        - websecure
+      tls:
+        certResolver: letsencrypt
+      middlewares:
+        - memory-oauth-discovery-path
+      service: memory-beta-candidate@file
+
+  middlewares:
+    memory-oauth-mcp-path:
+      replacePath:
+        path: "/mcp"
+    memory-oauth-discovery-path:
+      replacePath:
+        path: "/.well-known/oauth-protected-resource"
+
+  # UNBOUND until Mateo's handover. Fill in the candidate's exact private
+  # listener and its own mTLS transport, then remove this comment.
+  # services:
+  #   memory-beta-candidate:
+  #     loadBalancer:
+  #       serversTransport: memory-beta-candidate-mtls
+  #       servers:
+  #         - url: "https://<candidate-listener>"
