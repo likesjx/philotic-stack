@@ -37,6 +37,31 @@ This is the standard flow for an agent picking up and completing work:
 The flow ends at `session_close`. Do not scan afterwards — see
 [Scan Policy](#scan-policy-manual-only).
 
+### Ready and Done
+
+Agreed by both teams (Priti and Ellis proposed it on 2026-12-09; Valentine
+and Silas agreed). It sits here because there is no separate Agent Workflow
+skill.
+
+- **Ready** requires a bounded goal and seam, one accountable owner, exact
+  output and pass/stop criteria, prerequisites, and a qualified, authorized
+  lane. A task missing a prerequisite stays Not Ready, with an owner and a
+  next action.
+- **Acceptance is not a start.** A task moves through requested, received,
+  accepted, observed start and independently verified. Release is separate
+  and needs Jared's yes. A docs task can close at verified.
+- **Done** requires passing evidence on the exact artifact, plus any required
+  independent verification. Verify the exact revision; never verify by
+  redeploying.
+- **A producer marks its work ready for verification**, never independently
+  verified. Another agent verifies.
+- **Keep proofs separate**: package, runtime, two-client outcome and release
+  are each proved on their own.
+- **Every hold names its owner and what clears it.** Three failed checks
+  means blocked, not another retry.
+- **Log a receipt** at each start, stop, handoff and completion. A lead logs
+  it for an agent that can't write.
+
 ⚠️ **CRITICAL**: Before calling `session_start`, you MUST verify the seam exists and follow the full session protocol. See the `session-hygiene` skill for the complete agent session protocol. Failure to follow this protocol creates orphaned workstreams and breaks the coordination system.
 
 Use `graph_agent_dashboard` at any time to see who else is working and on what.
