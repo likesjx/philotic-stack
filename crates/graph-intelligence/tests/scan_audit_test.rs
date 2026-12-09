@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use graph_intelligence::scanner::audit::{
-    audit_scan, check_output_path, fingerprint_db, input_manifest, snapshot_database_with,
-    write_new_report, AuditFailure, AuditOptions, SourceResolver,
+    audit_scan, audit_scan_with, check_output_path, fingerprint_db, input_manifest,
+    snapshot_database_with, write_new_report, AuditFailure, AuditOptions, SourceResolver,
 };
 use graph_intelligence::{full_scan, GraphEngine, Mutation, ScanConfig};
 use sha2::{Digest, Sha256};
@@ -522,6 +522,9 @@ fn audit_of_a_missing_database_creates_nothing() {
     let db = dir.path().join("absent.db");
     let err = audit_scan(&db, dir.path(), &config(), &AuditOptions::default()).unwrap_err();
     assert!(err.to_string().contains("not found"));
+    let f = failure(&err);
+    assert_eq!(f.stage, "fingerprint");
+    assert!(f.final_check.as_ref().expect("final check ran").zero_write);
     assert!(fs::read_dir(dir.path()).unwrap().next().is_none());
 }
 
@@ -684,14 +687,14 @@ fn out_of_root_sources_are_refused_or_never_read() {
     assert_same_tree(&files_before, &tree(dir.path()));
 
     // Configured roots that leave the scan root: refused before the
-    // database is read, so there is nothing to check afterwards.
+    // database's content is read, and the final check still runs.
     for bad in ["../outside", "/etc", "crates/../../outside"] {
         let mut cfg = config();
         cfg.rust_roots = vec![bad.to_string()];
         let err = audit_scan(&db, &root, &cfg, &AuditOptions::default()).unwrap_err();
         let f = failure(&err);
         assert_eq!(f.stage, "config", "{bad}");
-        assert!(f.final_check.is_none());
+        assert!(f.final_check.as_ref().expect("final check ran").zero_write);
         assert!(!f.diagnostic.contains(bad), "{}", f.diagnostic);
     }
 
@@ -827,8 +830,8 @@ fn malformed_and_unreadable_inputs_fail_closed_and_change_nothing() {
     assert!(report.counts.removed_source_unreadable + report.counts.flagged_missing > 0);
     assert_same_tree(&files_before, &tree(dir.path()));
 
-    // 5. An unreadable database file stops the audit before anything is
-    //    read or created.
+    // 5. An unreadable database file stops the audit at the first
+    //    fingerprint: nothing was read, and there is no baseline to check.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -846,6 +849,11 @@ fn malformed_and_unreadable_inputs_fail_closed_and_change_nothing() {
                 f.diagnostic
             );
             assert!(f.final_check.is_none());
+            assert!(f
+                .final_check_error
+                .as_deref()
+                .unwrap()
+                .contains("no baseline"));
             assert_same_tree(&files_before, &tree(dir.path()));
         }
         fs::set_permissions(&db, fs::Permissions::from_mode(0o644)).unwrap();
@@ -859,6 +867,15 @@ fn malformed_and_unreadable_inputs_fail_closed_and_change_nothing() {
 fn shared_evidence_redacts_identifiers_paths_and_diagnostics() {
     let dir = tempfile::tempdir().unwrap();
     let (root, db) = seeded(dir.path());
+    // A node column the scan would set back, so the report has an `@name`
+    // change.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE nodes SET name = 'renamed_in_graph' WHERE id LIKE '%kept%' AND kind = 'function'",
+            [],
+        )
+        .unwrap();
 
     let report = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap();
     assert!(report.redaction.identifiers && report.redaction.values);
@@ -871,6 +888,10 @@ fn shared_evidence_redacts_identifiers_paths_and_diagnostics() {
         "owner_note",
         "audit-demo",
         "lib.rs",
+        "update_properties",
+        "\"@",
+        "doc_comment",
+        "body_hash",
     ] {
         assert!(!json.contains(leak), "report contains {leak:?}");
     }
@@ -897,10 +918,27 @@ fn shared_evidence_redacts_identifiers_paths_and_diagnostics() {
         }
     }
     for d in &report.dropped_values {
+        assert!(d.field.starts_with("key:"), "{}", d.field);
+    }
+    let mut saw_edit = false;
+    for c in &report.field_changes {
+        assert!(c.field.starts_with("key:"), "{}", c.field);
+        if let Some(edit) = &c.provenance.last_graph_edit {
+            assert!(edit.action.starts_with("action:"), "{}", edit.action);
+            saw_edit = true;
+        }
+    }
+    assert!(saw_edit, "the fixture has a logged graph edit");
+    let plain = audit_scan(&db, &root, &config(), &all()).unwrap();
+    let plain_fields: Vec<&str> = plain
+        .field_changes
+        .iter()
+        .map(|c| c.field.as_str())
+        .collect();
+    for schema_name in ["@name", "doc_comment"] {
         assert!(
-            d.field.starts_with("key:") || d.field.starts_with('@'),
-            "{}",
-            d.field
+            plain_fields.contains(&schema_name),
+            "shown when asked: {schema_name} in {plain_fields:?}"
         );
     }
 
@@ -1008,4 +1046,231 @@ fn library_git_calls_ignore_a_hostile_environment_and_never_touch_the_index() {
         report["source"]["git_head"].as_str().map(str::len),
         Some(40)
     );
+}
+
+/// Every step after the baselines is covered by the final check: an input
+/// changed during any of them, report building included, stops the audit
+/// with the change on record. All synthetic: the "intruder" is this test.
+#[test]
+fn every_stage_after_the_baselines_is_inside_the_final_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let intruder = root.join("docs/intruder.md");
+    for target in [
+        "output",
+        "config",
+        "fingerprint",
+        "confinement",
+        "snapshot",
+        "load",
+        "scan",
+        "read",
+        "source",
+        "report",
+    ] {
+        let err = audit_scan_with(
+            &db,
+            &root,
+            &config(),
+            &AuditOptions::default(),
+            None,
+            &|stage| {
+                if stage == target {
+                    fs::write(&intruder, "changed during the audit\n").unwrap();
+                }
+            },
+        )
+        .unwrap_err();
+        let f = failure(&err);
+        assert_eq!(f.stage, "final_check", "{target}: {err:#}");
+        let check = f.final_check.as_ref().expect("final check ran");
+        assert!(
+            !check.zero_write && !check.input_boundary.unchanged,
+            "{target}"
+        );
+        assert!(check.db_unchanged, "{target}");
+        assert!(
+            check.input_boundary.changed.iter().all(|p| p
+                .split_once(' ')
+                .is_some_and(|(_, path)| path.starts_with("path:"))),
+            "{target}: {:?}",
+            check.input_boundary.changed
+        );
+        fs::remove_file(&intruder).unwrap();
+    }
+}
+
+/// Writing the report is guarded too: a change during the write is caught
+/// and the report this call wrote is removed; a file someone else put at the
+/// report path is refused and left alone.
+#[test]
+fn report_writing_is_checked_and_never_left_behind_on_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let intruder = root.join("docs/intruder.md");
+
+    // An input changes while the report is written.
+    let out = elsewhere.path().join("report.json");
+    let err = audit_scan_with(
+        &db,
+        &root,
+        &config(),
+        &AuditOptions::default(),
+        Some(&out),
+        &|stage| {
+            if stage == "write" {
+                fs::write(&intruder, "changed during the write\n").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    let f = failure(&err);
+    assert_eq!(f.stage, "write", "{err:#}");
+    assert!(!f.final_check.as_ref().expect("final check ran").zero_write);
+    assert!(!out.exists(), "the report this call wrote is removed");
+    fs::remove_file(&intruder).unwrap();
+
+    // Another file appears at the report path after the path was checked.
+    let files_before = tree(dir.path());
+    let out = elsewhere.path().join("taken.json");
+    let err = audit_scan_with(
+        &db,
+        &root,
+        &config(),
+        &AuditOptions::default(),
+        Some(&out),
+        &|stage| {
+            if stage == "report" {
+                fs::write(&out, "someone else's file\n").unwrap();
+            }
+        },
+    )
+    .unwrap_err();
+    let f = failure(&err);
+    assert_eq!(f.stage, "write", "{err:#}");
+    assert!(f.final_check.as_ref().expect("final check ran").zero_write);
+    assert_eq!(fs::read_to_string(&out).unwrap(), "someone else's file\n");
+    assert_same_tree(&files_before, &tree(dir.path()));
+}
+
+/// The private directory's parent is checked before anything is created: with
+/// `TMPDIR` inside the scan root the audit stops at `snapshot` and the tree,
+/// directory modified times included, is unchanged.
+#[test]
+fn scratch_location_is_refused_before_anything_is_created() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let inside = root.join("tmp-inside");
+    fs::create_dir_all(&inside).unwrap();
+    let files_before = tree(dir.path());
+    let run = Command::new(env!("CARGO_BIN_EXE_scan-audit"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--root")
+        .arg(&root)
+        .env("TMPDIR", &inside)
+        .output()
+        .unwrap();
+    assert!(!run.status.success());
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(stderr.contains("stopped at snapshot"), "{stderr}");
+    assert!(stderr.contains("set TMPDIR elsewhere"), "{stderr}");
+    assert!(
+        stderr.contains("source tree and Git unchanged: true"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+    assert!(fs::read_dir(&inside).unwrap().next().is_none());
+    assert_same_tree(&files_before, &tree(dir.path()));
+}
+
+/// Scanner warnings name files. During the audit they are counted, not
+/// printed, so stderr carries nothing the report would redact.
+#[test]
+fn scanner_warnings_stay_off_stderr() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    write(&root, "crates/demo/src/broken_unparsable.rs", "fn (\n");
+    let files_before = tree(dir.path());
+
+    let report = audit_scan(&db, &root, &config(), &AuditOptions::default()).unwrap();
+    assert!(report.scanner_warnings_withheld >= 1);
+
+    let run = Command::new(env!("CARGO_BIN_EXE_scan-audit"))
+        .arg("--db")
+        .arg(&db)
+        .arg("--root")
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!stderr.contains("broken_unparsable"), "{stderr}");
+    assert!(!stderr.contains(dir.path().to_str().unwrap()), "{stderr}");
+    assert!(!stderr.contains("Warning"), "{stderr}");
+    assert!(stderr.contains("scanner_warnings_withheld="), "{stderr}");
+    assert!(!String::from_utf8_lossy(&run.stdout).contains("broken_unparsable"));
+    assert_same_tree(&files_before, &tree(dir.path()));
+}
+
+const PANIC_CHILD: &str = "SCAN_AUDIT_PANIC_CHILD_DIR";
+
+/// Run in a child process by `panics_stay_off_stderr_and_still_run_the_final_check`.
+#[test]
+fn panic_child() {
+    let Some(dir) = std::env::var_os(PANIC_CHILD) else {
+        return;
+    };
+    let dir = PathBuf::from(dir);
+    let (root, db) = seeded(&dir);
+    let secret = format!("{}/panic-secret-marker", dir.display());
+    let files_before = tree(&dir);
+    let err = audit_scan_with(
+        &db,
+        &root,
+        &config(),
+        &AuditOptions::default(),
+        None,
+        &|stage| {
+            if stage == "scan" {
+                panic!("synthetic panic naming {secret}");
+            }
+        },
+    )
+    .unwrap_err();
+    let f = failure(&err);
+    assert_eq!(f.stage, "scan");
+    assert!(f.diagnostic.starts_with("panicked ["), "{}", f.diagnostic);
+    assert!(!format!("{err:#}").contains("panic-secret-marker"));
+    assert!(f.final_check.as_ref().expect("final check ran").zero_write);
+    assert_same_tree(&files_before, &tree(&dir));
+    // Control: a panic outside the audit still reaches stderr, so its
+    // absence above is the audit's doing.
+    let _ = std::panic::catch_unwind(|| panic!("control-panic-marker"));
+    println!("panic child done");
+}
+
+/// A panic inside the audit returns a redacted failure with the final check,
+/// and prints nothing to stderr. Checked in a child process so stderr can be
+/// read.
+#[test]
+fn panics_stay_off_stderr_and_still_run_the_final_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let run = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "panic_child", "--nocapture", "--test-threads=1"])
+        .env(PANIC_CHILD, dir.path())
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stdout}\n{stderr}");
+    assert!(stdout.contains("panic child done"), "{stdout}");
+    assert!(stderr.contains("control-panic-marker"), "{stderr}");
+    assert!(!stderr.contains("panic-secret-marker"), "{stderr}");
+    assert!(!stdout.contains("panic-secret-marker"), "{stdout}");
 }

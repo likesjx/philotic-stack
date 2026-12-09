@@ -3,9 +3,12 @@
 //! metadata. See `graph_intelligence::scanner::audit`.
 
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use clap::Parser;
-use graph_intelligence::scanner::audit::{audit_scan, audit_scan_to_file, AuditOptions};
+use graph_intelligence::scanner::audit::{
+    audit_scan, audit_scan_to_file, AuditFailure, AuditOptions,
+};
 use graph_intelligence::scanner::ScanConfig;
 
 #[derive(Parser)]
@@ -46,8 +49,24 @@ struct Args {
     out: Option<PathBuf>,
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> ExitCode {
     let args = Args::parse();
+    match run(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            // Library failures are AuditFailures, whose text is already
+            // redacted unless --show-identifiers was given. Nothing else
+            // here carries input text.
+            match err.downcast_ref::<AuditFailure>() {
+                Some(failure) => eprintln!("[scan-audit] {failure}"),
+                None => eprintln!("[scan-audit] could not print the report"),
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run(args: Args) -> anyhow::Result<()> {
     let config = ScanConfig {
         rust_roots: vec!["crates".to_string(), "src".to_string()],
         doc_roots: vec!["docs".to_string()],
@@ -75,7 +94,7 @@ fn main() -> anyhow::Result<()> {
         "[scan-audit] zero_write={} db_unchanged={} inputs_unchanged={} snapshot_attempts={} \
          changes={} (snippet {}) dropped={} removed={} (missing {}, unreadable {}, present {}, \
          outside root {}, not file-backed {}) older-source={} identifiers_redacted={} \
-         values_redacted={} scan_error={}",
+         values_redacted={} scan_error={} scanner_warnings_withheld={}",
         report.zero_write,
         report.db_unchanged,
         report.input_boundary.unchanged,
@@ -93,6 +112,7 @@ fn main() -> anyhow::Result<()> {
         report.redaction.identifiers,
         report.redaction.values,
         report.scan_error.is_some(),
+        report.scanner_warnings_withheld,
     );
     Ok(())
 }

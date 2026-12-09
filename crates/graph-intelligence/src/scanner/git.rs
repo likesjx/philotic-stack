@@ -1,3 +1,4 @@
+use super::scan_warn;
 use std::path::Path;
 
 use anyhow::Result;
@@ -34,7 +35,7 @@ fn scan_commits(repo_root: &Path, engine: &GraphEngine, now: &chrono::DateTime<U
         .output()?;
 
     if !output.status.success() {
-        eprintln!("Warning: git log failed");
+        scan_warn!("Warning: git log failed");
         return Ok(());
     }
 
@@ -122,7 +123,7 @@ fn scan_branches(
         .output()?;
 
     if !output.status.success() {
-        eprintln!("Warning: git branch -r failed");
+        scan_warn!("Warning: git branch -r failed");
         return Ok(());
     }
 

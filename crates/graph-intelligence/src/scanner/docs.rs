@@ -1,3 +1,4 @@
+use super::scan_warn;
 use std::fs;
 use std::path::Path;
 
@@ -195,7 +196,7 @@ pub fn scan_docs(root: &Path, engine: &GraphEngine) -> Result<usize> {
                     worktree: String::new(),
                 })?;
             } else {
-                eprintln!(
+                scan_warn!(
                     "[scan] Proposal {} references unknown domain '{}'. Add it to DOMAIN_MAP.md before treating it as canonical.",
                     node_id, domain
                 );
@@ -488,7 +489,7 @@ fn parse_seam_registry(body: &str, engine: &GraphEngine) -> Result<()> {
                         worktree: String::new(),
                     })?;
                 } else {
-                    eprintln!(
+                    scan_warn!(
                         "[scan] Seam {} references unknown domain '{}'. Add the domain to DOMAIN_MAP.md first.",
                         seam_id, domain
                     );

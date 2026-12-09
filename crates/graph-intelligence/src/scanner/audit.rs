@@ -34,22 +34,37 @@
 //!    `core.fsmonitor=false`, so no call can refresh the index or start a
 //!    hook.
 //! 4. **A final check on every path out.** The database and sidecars are
-//!    fingerprinted (size and sha256), and the source tree plus every Git
-//!    directory is listed (path, kind, size, modified time, and sha256 for
-//!    files up to 4 MiB outside `objects/`), before the audit and again after
-//!    it, whether it finished, failed part-way or panicked. A report is
+//!    fingerprinted (size and sha256) first, then the source tree plus every
+//!    Git directory is listed (path, kind, size, modified time, and sha256
+//!    for files up to 4 MiB outside `objects/`). Every later step, including
+//!    the configuration and output-path checks, the missing-database
+//!    refusal, building the report and writing it, runs after those
+//!    baselines, and the same fingerprint and listing are taken again on
+//!    every path out: finished, failed part-way or panicked. A report is
 //!    returned only when everything matches. Any other outcome is an
 //!    [`AuditFailure`] that carries the stage it stopped at and the final
-//!    check's result.
+//!    check's result. Only a failure of the first fingerprint has nothing to
+//!    compare against; when the listing fails, the database alone is checked.
+//! 5. **Nothing unredacted on stderr.** While the audit runs, scanner
+//!    warnings on its thread are counted instead of printed, and a panic on
+//!    its thread prints nothing; the panic's text only reaches the caller as
+//!    a redacted diagnostic.
 //!
 //! A report file is only written by [`write_new_report`] or
 //! [`audit_scan_to_file`], which refuse an existing path or one inside any
-//! input and create the file owner-only.
+//! input and create the file owner-only. [`audit_scan_to_file`] writes it
+//! inside the guarded region: the inputs are checked again after the write,
+//! and the file is removed if anything changed.
+//!
+//! The private temporary directory's parent is checked to be outside every
+//! input before the directory is created.
 //!
 //! ## Redaction
 //!
-//! By default a report is safe to share as evidence. Record ids, property
-//! names, paths, agent names and error text are replaced by tokens (a kind
+//! By default a report is safe to share as evidence. Record ids, field and
+//! property names (node columns such as `@kind` and snippet fields included),
+//! logged mutation actions, paths, agent names and error text are replaced by
+//! tokens (a kind
 //! prefix and 12 hex digits of a sha256 salted with a random value made for
 //! that report and never stored), and values by their JSON kind, length and
 //! a salted hash. Equal tokens within one report mean equal inputs; tokens
@@ -95,7 +110,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{full_scan, read_only_git, ScanConfig};
+use super::{full_scan, read_only_git, QuietScan, ScanConfig};
 use crate::engine::GraphEngine;
 
 /// What the time and attribution fields in a report can and cannot show.
@@ -220,8 +235,10 @@ pub struct FinalCheck {
 /// `anyhow::Error::downcast_ref::<AuditFailure>()`.
 #[derive(Debug, Clone, Serialize)]
 pub struct AuditFailure {
-    /// `config`, `fingerprint`, `manifest`, `confinement`, `snapshot`,
-    /// `load`, `scan`, `read`, `source` or `final_check`.
+    /// `fingerprint` or `manifest` (taking the baselines), then `output`,
+    /// `config`, `fingerprint` (database missing), `confinement`,
+    /// `snapshot`, `load`, `scan`, `read`, `source`, `report`, `final_check`
+    /// or `write`.
     pub stage: &'static str,
     /// What went wrong, redacted unless `show_identifiers` was set.
     pub diagnostic: String,
@@ -230,6 +247,10 @@ pub struct AuditFailure {
     pub final_check: Option<FinalCheck>,
     /// Why the final check could not run, when it could not.
     pub final_check_error: Option<String>,
+    /// When the source tree could not be listed before the audit, so only the
+    /// database had a baseline: whether the database and sidecars were
+    /// byte-identical after it.
+    pub database_only_check: Option<bool>,
 }
 
 impl fmt::Display for AuditFailure {
@@ -246,11 +267,14 @@ impl fmt::Display for AuditFailure {
                  unchanged: {}.",
                 c.db_unchanged, c.input_boundary.unchanged
             ),
-            (None, Some(e)) => write!(f, "The final input check could not run: {e}."),
-            (None, None) => write!(
-                f,
-                "It stopped before reading the database's content or listing the source tree."
-            ),
+            (None, Some(e)) => {
+                write!(f, "The final input check could not run: {e}.")?;
+                match self.database_only_check {
+                    Some(same) => write!(f, " Database and sidecars unchanged: {same}."),
+                    None => Ok(()),
+                }
+            }
+            (None, None) => write!(f, "No final input check was recorded."),
         }
     }
 }
@@ -383,6 +407,9 @@ pub struct ScanAuditReport {
     /// are what it had done to the copy by then. Redacted to its class unless
     /// `show_identifiers` was set.
     pub scan_error: Option<String>,
+    /// Scanner warnings withheld from stderr during the audit. Their text can
+    /// name files and records, so only the count is reported.
+    pub scanner_warnings_withheld: usize,
     pub counts: AuditCounts,
     pub field_changes: Vec<FieldChange>,
     pub dropped_values: Vec<DroppedValue>,
@@ -420,60 +447,132 @@ pub fn audit_scan(
     config: &ScanConfig,
     options: &AuditOptions,
 ) -> Result<ScanAuditReport> {
+    run_audit(db_path, root, config, options, None, &|_| {})
+}
+
+/// [`audit_scan`], writing the report to the new file `out`. The output path
+/// is checked, and the report written, inside the guarded region: the inputs
+/// are checked again after the write, and on any failure a file this call
+/// created is removed.
+pub fn audit_scan_to_file(
+    db_path: &Path,
+    root: &Path,
+    config: &ScanConfig,
+    options: &AuditOptions,
+    out: &Path,
+) -> Result<ScanAuditReport> {
+    run_audit(db_path, root, config, options, Some(out), &|_| {})
+}
+
+/// [`audit_scan`] or [`audit_scan_to_file`] with `on_stage` called as each
+/// guarded stage starts (`output`, `config`, `fingerprint`, `confinement`,
+/// `snapshot`, `load`, `scan`, `read`, `source`, `report`, `write`). For
+/// tests that fail, panic or change an input at a given stage.
+#[doc(hidden)]
+pub fn audit_scan_with(
+    db_path: &Path,
+    root: &Path,
+    config: &ScanConfig,
+    options: &AuditOptions,
+    out: Option<&Path>,
+    on_stage: &dyn Fn(&'static str),
+) -> Result<ScanAuditReport> {
+    run_audit(db_path, root, config, options, out, on_stage)
+}
+
+const NO_BASELINE: &str = "the first fingerprint of the database failed, so there was no \
+                           baseline to compare against; the audit had only opened files for \
+                           reading";
+
+fn run_audit(
+    db_path: &Path,
+    root: &Path,
+    config: &ScanConfig,
+    options: &AuditOptions,
+    out: Option<&Path>,
+    on_stage: &dyn Fn(&'static str),
+) -> Result<ScanAuditReport> {
     let redact = Redactor::new(options);
-    let early = |stage: &'static str, err: anyhow::Error| -> anyhow::Error {
-        AuditFailure {
+    let quiet = QuietScan::new();
+    let failure = |stage: &'static str, err: &anyhow::Error, check: Result<FinalCheck>| {
+        let (final_check, final_check_error) = match check {
+            Ok(c) => (Some(c), None),
+            Err(ce) => (None, Some(redact.diagnostic(&ce))),
+        };
+        anyhow::Error::from(AuditFailure {
             stage,
-            diagnostic: redact.diagnostic(&err),
-            final_check: None,
-            final_check_error: None,
-        }
-        .into()
+            diagnostic: redact.diagnostic(err),
+            final_check,
+            final_check_error,
+            database_only_check: None,
+        })
     };
 
-    check_config(root, config).map_err(|e| early("config", e))?;
-    let db_before = fingerprint_db(db_path).map_err(|e| early("fingerprint", e))?;
-    if !db_before.main.exists {
-        return Err(early(
-            "fingerprint",
-            refusal(
-                "graph database not found",
-                format!("graph database not found: {}", db_path.display()),
-            ),
-        ));
-    }
-    let manifest_before = input_manifest(root).map_err(|e| early("manifest", e))?;
-
-    // From here on every path out, error or panic included, runs the final
-    // check before returning.
-    let stage = Cell::new("confinement");
-    let work = catch_unwind(AssertUnwindSafe(|| {
-        run_on_snapshot(db_path, root, config, &manifest_before, &stage)
-    }))
-    .unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<&str>()
-            .map(|s| s.to_string())
-            .or_else(|| panic.downcast_ref::<String>().cloned())
-            .unwrap_or_default();
-        Err(refusal("panicked", format!("panicked: {message}")))
-    });
-    let check = final_check(db_path, root, &db_before, &manifest_before, &redact);
-
-    let (work, check) = match (work, check) {
-        (Ok(work), Ok(check)) => (work, check),
-        (Err(e), check) => {
-            let (final_check, final_check_error) = match check {
-                Ok(c) => (Some(c), None),
-                Err(ce) => (None, Some(redact.diagnostic(&ce))),
-            };
+    // Baselines first. Nothing below them escapes the final check.
+    let db_before = match fingerprint_db(db_path) {
+        Ok(fp) => fp,
+        Err(e) => {
             return Err(AuditFailure {
-                stage: stage.get(),
+                stage: "fingerprint",
                 diagnostic: redact.diagnostic(&e),
-                final_check,
-                final_check_error,
+                final_check: None,
+                final_check_error: Some(NO_BASELINE.to_string()),
+                database_only_check: None,
+            }
+            .into())
+        }
+    };
+    let manifest_before = match input_manifest(root) {
+        Ok(m) => m,
+        Err(e) => {
+            let db_check = fingerprint_db(db_path).map(|after| after == db_before);
+            return Err(AuditFailure {
+                stage: "manifest",
+                diagnostic: redact.diagnostic(&e),
+                final_check: None,
+                final_check_error: Some(match &db_check {
+                    Ok(_) => "the source tree could not be listed before the audit, so only the \
+                              database was checked"
+                        .to_string(),
+                    Err(ce) => redact.diagnostic(ce),
+                }),
+                database_only_check: db_check.ok(),
             }
             .into());
+        }
+    };
+    let check = || final_check(db_path, root, &db_before, &manifest_before, &redact);
+
+    let stage = Cell::new("output");
+    let body = guarded(|| {
+        guarded_work(
+            db_path,
+            root,
+            config,
+            options,
+            out,
+            &db_before,
+            &manifest_before,
+            &redact,
+            &|name| {
+                stage.set(name);
+                on_stage(name);
+            },
+        )
+    });
+    let body = match (body, check()) {
+        (Ok(body), Ok(c)) if c.zero_write => (body, c),
+        (Ok(_), Ok(c)) => {
+            return Err(AuditFailure {
+                stage: "final_check",
+                diagnostic: "an input changed during the audit; the audit opens no input for \
+                             writing, so another process may have written to it"
+                    .to_string(),
+                final_check: Some(c),
+                final_check_error: None,
+                database_only_check: None,
+            }
+            .into())
         }
         (Ok(_), Err(ce)) => {
             let diagnostic = redact.diagnostic(&ce);
@@ -482,68 +581,83 @@ pub fn audit_scan(
                 diagnostic: diagnostic.clone(),
                 final_check: None,
                 final_check_error: Some(diagnostic),
+                database_only_check: None,
             }
             .into());
         }
+        (Err(e), c) => return Err(failure(stage.get(), &e, c)),
     };
-    if !check.zero_write {
-        return Err(AuditFailure {
-            stage: "final_check",
-            diagnostic: "an input changed during the audit; the audit opens no input for \
-                         writing, so another process may have written to it"
-                .to_string(),
-            final_check: Some(check),
-            final_check_error: None,
-        }
-        .into());
-    }
+    let report = ScanAuditReport::assemble(body.1, body.0, quiet.withheld());
 
-    let mut builder = ReportBuilder::new(root, config, &work.before, &redact);
-    builder.diff(&work.before, &work.after);
-    Ok(builder.finish(
-        ReportHead {
-            check,
-            snapshot: work.snapshot,
-            source: redact.source(work.source),
-            scan_error: work.scan_error.as_ref().map(|e| redact.diagnostic(e)),
-        },
-        options,
-    ))
+    if let Some(out) = out {
+        // A file already here is not this call's, and is never removed.
+        let existed = fs::symlink_metadata(out).is_ok();
+        let written = guarded(|| {
+            on_stage("write");
+            write_new_report(out, db_path, root, &serde_json::to_string_pretty(&report)?)
+        });
+        let after = check();
+        let ok = written.is_ok() && after.as_ref().is_ok_and(|c| c.zero_write);
+        if !ok {
+            if !existed && fs::symlink_metadata(out).is_ok() {
+                let _ = fs::remove_file(out);
+            }
+            let err = written.err().unwrap_or_else(|| {
+                refusal(
+                    "an input changed while the report was written",
+                    "an input changed while the report was written".to_string(),
+                )
+            });
+            return Err(failure("write", &err, after));
+        }
+    }
+    drop(quiet);
+    Ok(report)
 }
 
-/// Check the output path, run the audit, then write its report to that new
-/// file. The path is checked before any input is read.
-pub fn audit_scan_to_file(
+/// Run `work`, turning a panic into an error.
+fn guarded<T>(work: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<&str>()
+            .map(|s| s.to_string())
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default();
+        Err(refusal("panicked", format!("panicked: {message}")))
+    })
+}
+
+/// Everything after the baselines and before the final check. `stage` names
+/// the step in progress, so a failure or panic can say where it stopped.
+#[allow(clippy::too_many_arguments)]
+fn guarded_work(
     db_path: &Path,
     root: &Path,
     config: &ScanConfig,
     options: &AuditOptions,
-    out: &Path,
-) -> Result<ScanAuditReport> {
-    check_output_path(out, db_path, root)?;
-    let report = audit_scan(db_path, root, config, options)?;
-    write_new_report(out, db_path, root, &serde_json::to_string_pretty(&report)?)?;
-    Ok(report)
-}
-
-struct Work {
-    snapshot: SnapshotInfo,
-    before: Snapshot,
-    after: Snapshot,
-    scan_error: Option<anyhow::Error>,
-    source: SourceInfo,
-}
-
-/// Everything between the first and the final check. `stage` names the step
-/// in progress, so a failure or panic can say where it stopped.
-fn run_on_snapshot(
-    db_path: &Path,
-    root: &Path,
-    config: &ScanConfig,
+    out: Option<&Path>,
+    db_before: &DbFingerprint,
     manifest: &InputManifest,
-    stage: &Cell<&'static str>,
-) -> Result<Work> {
-    stage.set("confinement");
+    redact: &Redactor,
+    stage: &dyn Fn(&'static str),
+) -> Result<ReportBody> {
+    stage("output");
+    if let Some(out) = out {
+        check_output_path(out, db_path, root)?;
+    }
+
+    stage("config");
+    check_config(root, config)?;
+
+    stage("fingerprint");
+    if !db_before.main.exists {
+        return Err(refusal(
+            "graph database not found",
+            format!("graph database not found: {}", db_path.display()),
+        ));
+    }
+
+    stage("confinement");
     let leaving = manifest.symlinks_leaving_root();
     if !leaving.is_empty() {
         return Err(refusal(
@@ -556,34 +670,39 @@ fn run_on_snapshot(
         ));
     }
 
-    stage.set("snapshot");
+    stage("snapshot");
     let keep_apart = input_dirs(db_path, root)?;
     let (snapshot, snapshot_info) = snapshot_database_with(db_path, &keep_apart, &mut |_| {})?;
 
     // Baseline and working copy both come from the one snapshot. Both get the
     // same schema pass, so a migration the engine would run shows up on
     // neither side of the diff.
-    stage.set("load");
+    stage("load");
     let baseline = GraphEngine::from_connection(copy_to_memory(&snapshot)?)?;
     let mut work = GraphEngine::from_connection(copy_to_memory(&snapshot)?)?;
     drop(snapshot);
 
-    stage.set("scan");
+    stage("scan");
     let scan_error = full_scan(root, config, &mut work).err();
 
-    stage.set("read");
+    stage("read");
     let before = Snapshot::read(baseline.connection())?;
     let after = Snapshot::read(work.connection())?;
 
-    stage.set("source");
+    stage("source");
     let source = source_info(root);
-    Ok(Work {
-        snapshot: snapshot_info,
-        before,
-        after,
-        scan_error,
-        source,
-    })
+
+    // Building the report reads source files' metadata, so it stays inside
+    // the guarded region too.
+    stage("report");
+    let mut builder = ReportBuilder::new(root, config, &before, redact);
+    builder.diff(&before, &after);
+    Ok(builder.finish(
+        snapshot_info,
+        redact.source(source),
+        scan_error.as_ref().map(|e| redact.diagnostic(e)),
+        options,
+    ))
 }
 
 fn final_check(
@@ -701,14 +820,11 @@ impl Redactor {
         self.token("path", path)
     }
 
-    /// Column (`@name`) and snippet field names are schema and kept;
-    /// property names can carry identifiers and are tokens.
+    /// Every field name is a token: property names can carry identifiers,
+    /// and column (`@kind`) and snippet field names would show which kind of
+    /// change a record had.
     fn field(&self, field: &str) -> String {
-        if field.starts_with('@') || SNIPPET_FIELDS.contains(&field) {
-            field.to_string()
-        } else {
-            self.token("key", field)
-        }
+        self.token("key", field)
     }
 
     fn edge(&self, key: &EdgeKey) -> String {
@@ -749,7 +865,7 @@ impl Redactor {
     fn edit(&self, edit: &GraphEdit) -> GraphEdit {
         GraphEdit {
             timestamp: edit.timestamp.clone(),
-            action: edit.action.clone(),
+            action: self.token("action", &edit.action),
             agent: edit.agent.as_deref().map(|a| self.token("agent", a)),
         }
     }
@@ -841,6 +957,20 @@ pub fn snapshot_database_with(
     keep_apart: &[PathBuf],
     between: &mut dyn FnMut(u32),
 ) -> Result<(Connection, SnapshotInfo)> {
+    // Check where the private directory would go before creating anything.
+    let scratch_parent = std::env::temp_dir()
+        .canonicalize()
+        .context("temporary directory")?;
+    if let Some(input) = keep_apart.iter().find(|p| scratch_parent.starts_with(p)) {
+        return Err(refusal(
+            "the temporary directory is inside an input; set TMPDIR elsewhere",
+            format!(
+                "the temporary directory {} is inside input {}; set TMPDIR elsewhere",
+                scratch_parent.display(),
+                input.display()
+            ),
+        ));
+    }
     for attempt in 1..=SNAPSHOT_ATTEMPTS {
         let before = fingerprint_db(db_path)?;
         if !before.main.exists {
@@ -855,19 +985,8 @@ pub fn snapshot_database_with(
         }
         let dir = tempfile::Builder::new()
             .prefix("scan-audit-")
-            .tempdir()
+            .tempdir_in(&scratch_parent)
             .context("create private snapshot directory")?;
-        let dir_real = dir.path().canonicalize()?;
-        if let Some(input) = keep_apart.iter().find(|p| dir_real.starts_with(p)) {
-            return Err(refusal(
-                "the private temporary directory is inside an input; set TMPDIR elsewhere",
-                format!(
-                    "the temporary directory {} is inside input {}; set TMPDIR elsewhere",
-                    dir_real.display(),
-                    input.display()
-                ),
-            ));
-        }
         let copy = dir.path().join("snapshot.db");
         let main_sha = copy_hashing(db_path, &copy)?;
         let wal_sha = if before.wal.exists {
@@ -1566,11 +1685,51 @@ impl SourceResolver {
     }
 }
 
-struct ReportHead {
-    check: FinalCheck,
+/// Everything in a report except the final check, which only exists once
+/// the guarded work is over.
+struct ReportBody {
     snapshot: SnapshotInfo,
     source: SourceInfo,
+    redaction: RedactionInfo,
     scan_error: Option<String>,
+    counts: AuditCounts,
+    field_changes: Vec<FieldChange>,
+    dropped_values: Vec<DroppedValue>,
+    removed_records: Vec<RemovedRecord>,
+    flagged_missing: Vec<RemovedRecord>,
+    older_source_overwrites: Vec<String>,
+    recreated_nodes: Vec<String>,
+    created_nodes: Vec<String>,
+    created_edges: Vec<String>,
+    truncated: bool,
+}
+
+impl ScanAuditReport {
+    fn assemble(check: FinalCheck, body: ReportBody, scanner_warnings_withheld: usize) -> Self {
+        ScanAuditReport {
+            zero_write: check.zero_write,
+            db_unchanged: check.db_unchanged,
+            db_before: check.db_before,
+            db_after: check.db_after,
+            snapshot: body.snapshot,
+            input_boundary: check.input_boundary,
+            source: body.source,
+            redaction: body.redaction,
+            evidence_note: EVIDENCE_NOTE,
+            scan_error: body.scan_error,
+            scanner_warnings_withheld,
+            counts: body.counts,
+            field_changes: body.field_changes,
+            dropped_values: body.dropped_values,
+            removed_records: body.removed_records,
+            flagged_missing: body.flagged_missing,
+            older_source_overwrites: body.older_source_overwrites,
+            recreated_nodes: body.recreated_nodes,
+            created_nodes: body.created_nodes,
+            created_edges: body.created_edges,
+            truncated: body.truncated,
+        }
+    }
 }
 
 struct ReportBuilder<'a> {
@@ -1885,7 +2044,13 @@ impl<'a> ReportBuilder<'a> {
         }
     }
 
-    fn finish(mut self, head: ReportHead, options: &AuditOptions) -> ScanAuditReport {
+    fn finish(
+        mut self,
+        snapshot: SnapshotInfo,
+        source: SourceInfo,
+        scan_error: Option<String>,
+        options: &AuditOptions,
+    ) -> ReportBody {
         self.counts.older_source_overwrites = self.older_source_overwrites.len();
         let mut truncated = false;
         let mut cap = |len: usize| -> usize {
@@ -1913,17 +2078,11 @@ impl<'a> ReportBuilder<'a> {
         self.created_nodes.truncate(n);
         let n = cap(self.created_edges.len());
         self.created_edges.truncate(n);
-        ScanAuditReport {
-            zero_write: head.check.zero_write,
-            db_unchanged: head.check.db_unchanged,
-            db_before: head.check.db_before,
-            db_after: head.check.db_after,
-            snapshot: head.snapshot,
-            input_boundary: head.check.input_boundary,
-            source: head.source,
+        ReportBody {
+            snapshot,
+            source,
             redaction: self.redact.info(),
-            evidence_note: EVIDENCE_NOTE,
-            scan_error: head.scan_error,
+            scan_error,
             counts: self.counts,
             field_changes: self.field_changes,
             dropped_values: self.dropped_values,

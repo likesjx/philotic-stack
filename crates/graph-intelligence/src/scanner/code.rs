@@ -1,3 +1,4 @@
+use super::scan_warn;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -118,7 +119,7 @@ pub fn scan_rust_workspace(
             let file_ast = match syn::parse_file(&source) {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("Warning: failed to parse {}: {}", rel_path, e);
+                    scan_warn!("Warning: failed to parse {}: {}", rel_path, e);
                     metrics.parse_failures += 1;
                     continue;
                 }

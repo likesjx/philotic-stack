@@ -153,7 +153,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
             // Note: We can't actually do the embedding here without async runtime
             // and the ONNX client. For now, we log that there are unembedded nodes.
             // A background task or manual batch embed should be used.
-            eprintln!(
+            scan_warn!(
                 "[scan] Found {} unembedded proposals. Run: graph_embed_batch with kind=proposal",
                 unembedded.len()
             );
@@ -175,7 +175,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
 
     let restored = engine.restore_embeddings(&embedding_snapshot).unwrap_or(0);
     if restored > 0 {
-        eprintln!("[scan] restored {} embeddings across rescan", restored);
+        scan_warn!("[scan] restored {} embeddings across rescan", restored);
     }
 
     // Record scan completion so freshness is observable (surfaced as last_scan in /api/status)
@@ -218,4 +218,64 @@ pub(crate) fn read_only_git() -> std::process::Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
     cmd
+}
+
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WITHHELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Print a scanner warning to stderr, or count it without printing while a
+/// [`QuietScan`] is active on this thread.
+pub(crate) fn warn(args: std::fmt::Arguments<'_>) {
+    if QUIET.with(|q| q.get()) {
+        WITHHELD.with(|w| w.set(w.get() + 1));
+    } else {
+        eprintln!("{args}");
+    }
+}
+
+/// Scanner warnings, which can name files, nodes and domains. Routed through
+/// [`warn`] so the scan audit can keep them off stderr.
+macro_rules! scan_warn {
+    ($($arg:tt)*) => { $crate::scanner::warn(format_args!($($arg)*)) };
+}
+pub(crate) use scan_warn;
+
+/// While alive, scanner warnings on this thread are counted instead of
+/// printed, and a panic on this thread prints nothing: the process's panic
+/// hook is wrapped once so it skips threads that are quiet. Used by the scan
+/// audit so nothing it reads reaches stderr unredacted.
+pub(crate) struct QuietScan {
+    was_quiet: bool,
+    withheld_before: usize,
+}
+
+impl QuietScan {
+    pub(crate) fn new() -> Self {
+        static WRAP_HOOK: std::sync::Once = std::sync::Once::new();
+        WRAP_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if !QUIET.with(|q| q.get()) {
+                    previous(info);
+                }
+            }));
+        });
+        Self {
+            was_quiet: QUIET.with(|q| q.replace(true)),
+            withheld_before: WITHHELD.with(|w| w.get()),
+        }
+    }
+
+    /// Warnings withheld on this thread since this guard was made.
+    pub(crate) fn withheld(&self) -> usize {
+        WITHHELD.with(|w| w.get()) - self.withheld_before
+    }
+}
+
+impl Drop for QuietScan {
+    fn drop(&mut self) {
+        QUIET.with(|q| q.set(self.was_quiet));
+    }
 }
