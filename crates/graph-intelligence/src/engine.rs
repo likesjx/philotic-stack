@@ -99,6 +99,21 @@ impl GraphEngine {
         Ok(engine)
     }
 
+    /// Wrap an already-open connection and make sure the schema is present.
+    ///
+    /// Used by the write-free scan audit, which runs the scanner against an
+    /// in-memory copy of a graph database rather than the database itself.
+    pub fn from_connection(conn: Connection) -> Result<Self> {
+        let engine = Self { conn };
+        engine.init_schema()?;
+        Ok(engine)
+    }
+
+    /// Read access to the underlying connection, for the scan audit's diff.
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
     pub fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "

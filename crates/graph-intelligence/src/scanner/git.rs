@@ -1,5 +1,5 @@
+use super::scan_warn;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::Result;
 use chrono::Utc;
@@ -29,13 +29,13 @@ pub fn scan_git(repo_root: &Path, engine: &GraphEngine) -> Result<()> {
 }
 
 fn scan_commits(repo_root: &Path, engine: &GraphEngine, now: &chrono::DateTime<Utc>) -> Result<()> {
-    let output = Command::new("git")
+    let output = super::read_only_git()
         .args(["log", "--oneline", "-100", "--format=%H %s"])
         .current_dir(repo_root)
         .output()?;
 
     if !output.status.success() {
-        eprintln!("Warning: git log failed");
+        scan_warn!("Warning: git log failed");
         return Ok(());
     }
 
@@ -73,7 +73,7 @@ fn scan_commits(repo_root: &Path, engine: &GraphEngine, now: &chrono::DateTime<U
     }
 
     // For each recent commit, find which files it touched and create References edges
-    let file_output = Command::new("git")
+    let file_output = super::read_only_git()
         .args(["log", "--oneline", "-30", "--name-only", "--format=%H"])
         .current_dir(repo_root)
         .output()?;
@@ -117,13 +117,13 @@ fn scan_branches(
     engine: &GraphEngine,
     now: &chrono::DateTime<Utc>,
 ) -> Result<()> {
-    let output = Command::new("git")
+    let output = super::read_only_git()
         .args(["branch", "-r", "--format=%(refname:short)"])
         .current_dir(repo_root)
         .output()?;
 
     if !output.status.success() {
-        eprintln!("Warning: git branch -r failed");
+        scan_warn!("Warning: git branch -r failed");
         return Ok(());
     }
 
@@ -141,7 +141,7 @@ fn scan_branches(
         let mut ahead = 0u32;
         let mut behind = 0u32;
         if branch_name != "develop" && branch_name != "main" {
-            let ab_output = Command::new("git")
+            let ab_output = super::read_only_git()
                 .args([
                     "rev-list",
                     "--left-right",
@@ -191,7 +191,7 @@ fn scan_worktrees(
     engine: &GraphEngine,
     now: &chrono::DateTime<Utc>,
 ) -> Result<()> {
-    let output = Command::new("git")
+    let output = super::read_only_git()
         .args(["worktree", "list", "--porcelain"])
         .current_dir(repo_root)
         .output()?;
@@ -309,7 +309,7 @@ fn scan_worktrees(
 
 /// List all local branches via `git branch`.
 fn list_local_branches(repo_root: &Path) -> Vec<String> {
-    let out = Command::new("git")
+    let out = super::read_only_git()
         .args(["branch", "--format=%(refname:short)"])
         .current_dir(repo_root)
         .output();
@@ -401,7 +401,7 @@ fn upsert_worktree(
 
 /// Count commits on `branch` that are ahead of develop.
 fn commit_count_ahead(repo_root: &Path, branch: &str) -> u32 {
-    let out = Command::new("git")
+    let out = super::read_only_git()
         .args([
             "rev-list",
             "--count",
