@@ -243,12 +243,44 @@ macro_rules! scan_warn {
 pub(crate) use scan_warn;
 
 /// While alive, scanner warnings on this thread are counted instead of
-/// printed, and a panic on this thread prints nothing: the process's panic
-/// hook is wrapped once so it skips threads that are quiet. Used by the scan
-/// audit so nothing it reads reaches stderr unredacted.
+/// printed, `tracing` events on this thread go to a subscriber that only
+/// counts them (so a caller's own subscriber never sees them), and a panic
+/// on this thread prints nothing: the process's panic hook is wrapped once so
+/// it skips threads that are quiet. Used by the scan audit so nothing it
+/// reads reaches stderr or a log unredacted.
 pub(crate) struct QuietScan {
     was_quiet: bool,
     withheld_before: usize,
+    _tracing: tracing::dispatcher::DefaultGuard,
+}
+
+/// A `tracing` subscriber that records nothing and counts each event as a
+/// withheld warning.
+struct WithholdEvents;
+
+impl tracing::Subscriber for WithholdEvents {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        WITHHELD.with(|w| w.set(w.get() + 1));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
 }
 
 impl QuietScan {
@@ -265,6 +297,7 @@ impl QuietScan {
         Self {
             was_quiet: QUIET.with(|q| q.replace(true)),
             withheld_before: WITHHELD.with(|w| w.get()),
+            _tracing: tracing::dispatcher::set_default(&tracing::Dispatch::new(WithholdEvents)),
         }
     }
 

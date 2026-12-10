@@ -52,9 +52,13 @@
 //!
 //! A report file is only written by [`write_new_report`] or
 //! [`audit_scan_to_file`], which refuse an existing path or one inside any
-//! input and create the file owner-only. [`audit_scan_to_file`] writes it
-//! inside the guarded region: the inputs are checked again after the write,
-//! and the file is removed if anything changed.
+//! input. The report is written owner-only into a private directory created
+//! beside the destination, and hard-linked into place, which fails rather
+//! than replace anything at the path. Nothing at the destination is ever
+//! removed. [`audit_scan_to_file`] checks the inputs after staging and only
+//! then publishes; it checks them again after publishing, and a change found
+//! then fails the audit with `report_published` set, leaving the file. A
+//! failure to remove the staging directory is returned, never ignored.
 //!
 //! The private temporary directory's parent is checked to be outside every
 //! input before the directory is created.
@@ -237,8 +241,9 @@ pub struct FinalCheck {
 pub struct AuditFailure {
     /// `fingerprint` or `manifest` (taking the baselines), then `output`,
     /// `config`, `fingerprint` (database missing), `confinement`,
-    /// `snapshot`, `load`, `scan`, `read`, `source`, `report`, `final_check`
-    /// or `write`.
+    /// `snapshot`, `load`, `scan`, `read`, `source`, `report`, `final_check`,
+    /// then, when writing a report, `write` (staging it privately),
+    /// `publish` or `cleanup`.
     pub stage: &'static str,
     /// What went wrong, redacted unless `show_identifiers` was set.
     pub diagnostic: String,
@@ -251,6 +256,13 @@ pub struct AuditFailure {
     /// database had a baseline: whether the database and sidecars were
     /// byte-identical after it.
     pub database_only_check: Option<bool>,
+    /// Whether the report file was published at the requested path. A
+    /// published report is never removed, because the audit cannot prove
+    /// that what is at the path afterwards is still its own file.
+    pub report_published: bool,
+    /// Why the private staging directory could not be removed, when it
+    /// could not. Never suppressed.
+    pub cleanup_error: Option<String>,
 }
 
 impl fmt::Display for AuditFailure {
@@ -275,7 +287,21 @@ impl fmt::Display for AuditFailure {
                 }
             }
             (None, None) => write!(f, "No final input check was recorded."),
+        }?;
+        if self.report_published {
+            write!(
+                f,
+                " The report file was published before this was found and is left in place; \
+                 do not use it."
+            )?;
         }
+        if let Some(e) = &self.cleanup_error {
+            write!(
+                f,
+                " The private staging directory could not be removed: {e}."
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -451,9 +477,8 @@ pub fn audit_scan(
 }
 
 /// [`audit_scan`], writing the report to the new file `out`. The output path
-/// is checked, and the report written, inside the guarded region: the inputs
-/// are checked again after the write, and on any failure a file this call
-/// created is removed.
+/// is checked, and the report staged and published, inside the guarded
+/// region; see the module documentation. Nothing at `out` is ever removed.
 pub fn audit_scan_to_file(
     db_path: &Path,
     root: &Path,
@@ -466,7 +491,8 @@ pub fn audit_scan_to_file(
 
 /// [`audit_scan`] or [`audit_scan_to_file`] with `on_stage` called as each
 /// guarded stage starts (`output`, `config`, `fingerprint`, `confinement`,
-/// `snapshot`, `load`, `scan`, `read`, `source`, `report`, `write`). For
+/// `snapshot`, `load`, `scan`, `read`, `source`, `report`, `write`,
+/// `publish`, `cleanup`). For
 /// tests that fail, panic or change an input at a given stage.
 #[doc(hidden)]
 pub fn audit_scan_with(
@@ -505,6 +531,8 @@ fn run_audit(
             final_check,
             final_check_error,
             database_only_check: None,
+            report_published: false,
+            cleanup_error: None,
         })
     };
 
@@ -518,6 +546,8 @@ fn run_audit(
                 final_check: None,
                 final_check_error: Some(NO_BASELINE.to_string()),
                 database_only_check: None,
+                report_published: false,
+                cleanup_error: None,
             }
             .into())
         }
@@ -537,6 +567,8 @@ fn run_audit(
                     Err(ce) => redact.diagnostic(ce),
                 }),
                 database_only_check: db_check.ok(),
+                report_published: false,
+                cleanup_error: None,
             }
             .into());
         }
@@ -571,6 +603,8 @@ fn run_audit(
                 final_check: Some(c),
                 final_check_error: None,
                 database_only_check: None,
+                report_published: false,
+                cleanup_error: None,
             }
             .into())
         }
@@ -582,6 +616,8 @@ fn run_audit(
                 final_check: None,
                 final_check_error: Some(diagnostic),
                 database_only_check: None,
+                report_published: false,
+                cleanup_error: None,
             }
             .into());
         }
@@ -590,25 +626,82 @@ fn run_audit(
     let report = ScanAuditReport::assemble(body.1, body.0, quiet.withheld());
 
     if let Some(out) = out {
-        // A file already here is not this call's, and is never removed.
-        let existed = fs::symlink_metadata(out).is_ok();
-        let written = guarded(|| {
+        // The report is staged in a private directory this call creates, the
+        // inputs are checked, and only then is it linked into place, which
+        // fails rather than replace anything at the path. Nothing at the
+        // report path is ever removed.
+        let with = |stage: &'static str,
+                    err: &anyhow::Error,
+                    check: Result<FinalCheck>,
+                    published: bool,
+                    cleanup: Result<()>| {
+            let mut f = match failure(stage, err, check).downcast::<AuditFailure>() {
+                Ok(f) => f,
+                Err(e) => return e,
+            };
+            f.report_published = published;
+            f.cleanup_error = cleanup.err().map(|e| redact.diagnostic(&e));
+            anyhow::Error::from(f)
+        };
+        let contents = serde_json::to_string_pretty(&report)?;
+        let staged = guarded(|| {
             on_stage("write");
-            write_new_report(out, db_path, root, &serde_json::to_string_pretty(&report)?)
+            StagedReport::create(out, db_path, root, &contents)
+        });
+        let staged = match staged {
+            Ok(s) => s,
+            Err(e) => return Err(with("write", &e, check(), false, Ok(()))),
+        };
+        match check() {
+            Ok(c) if c.zero_write => {}
+            after => {
+                let cleanup = staged.remove();
+                let err = after
+                    .as_ref()
+                    .err()
+                    .map(|e| anyhow::anyhow!("{e:#}"))
+                    .unwrap_or_else(|| {
+                        refusal(
+                            "an input changed while the report was staged",
+                            "an input changed while the report was staged".to_string(),
+                        )
+                    });
+                return Err(with("write", &err, after, false, cleanup));
+            }
+        }
+        if let Err(e) = guarded(|| {
+            on_stage("publish");
+            staged.publish(out)
+        }) {
+            let cleanup = staged.remove();
+            return Err(with("publish", &e, check(), false, cleanup));
+        }
+        let cleanup = guarded(|| {
+            on_stage("cleanup");
+            staged.remove()
         });
         let after = check();
-        let ok = written.is_ok() && after.as_ref().is_ok_and(|c| c.zero_write);
-        if !ok {
-            if !existed && fs::symlink_metadata(out).is_ok() {
-                let _ = fs::remove_file(out);
-            }
-            let err = written.err().unwrap_or_else(|| {
-                refusal(
-                    "an input changed while the report was written",
-                    "an input changed while the report was written".to_string(),
-                )
-            });
-            return Err(failure("write", &err, after));
+        if let Err(ce) = cleanup {
+            let err = refusal(
+                "the private staging directory could not be removed",
+                "the private staging directory could not be removed".to_string(),
+            );
+            return Err(with("cleanup", &err, after, true, Err(ce)));
+        }
+        let unchanged = after.as_ref().is_ok_and(|c| c.zero_write);
+        if !unchanged {
+            let why = if after.is_ok() {
+                "an input changed after the report was staged"
+            } else {
+                "the final input check could not run after publishing"
+            };
+            return Err(with(
+                "publish",
+                &refusal(why, why.to_string()),
+                after,
+                true,
+                Ok(()),
+            ));
         }
     }
     drop(quiet);
@@ -1200,23 +1293,110 @@ pub fn check_output_path(out: &Path, db_path: &Path, root: &Path) -> Result<()> 
     Ok(())
 }
 
-/// Write the report to a new file (never overwriting) outside every input,
-/// readable only by the owner where the platform supports it. The path is
-/// checked with [`check_output_path`] first.
+/// Write the report to a new file outside every input, never replacing
+/// anything at `out`: it is written owner-only into a private directory
+/// created beside `out`, then hard-linked into place (which fails if
+/// anything is already at `out`), and the private directory is removed. The
+/// path is checked with [`check_output_path`] first. A failure to remove the
+/// private directory is returned, never ignored; `out` itself is never
+/// removed.
 pub fn write_new_report(out: &Path, db_path: &Path, root: &Path, contents: &str) -> Result<()> {
-    check_output_path(out, db_path, root)?;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+    let staged = StagedReport::create(out, db_path, root, contents)?;
+    let published = staged.publish(out);
+    let cleanup = staged.remove();
+    match (published, cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(e),
+        (Ok(()), Err(c)) => Err(c.context("the report was published")),
+        (Err(e), Err(c)) => Err(e.context(format!("{c:#}"))),
     }
-    let mut file = options
-        .open(out)
-        .with_context(|| format!("create {}", out.display()))?;
-    file.write_all(contents.as_bytes())?;
-    Ok(())
+}
+
+/// A report written into a private directory this process created, not yet
+/// at its destination.
+struct StagedReport {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl StagedReport {
+    /// Check `out`, create an owner-only directory beside it and write the
+    /// report there owner-only. On failure, whatever this call created is
+    /// removed and a removal failure is reported with the error.
+    fn create(out: &Path, db_path: &Path, root: &Path, contents: &str) -> Result<Self> {
+        check_output_path(out, db_path, root)?;
+        let parent = match out.parent() {
+            Some(p) if !p.as_os_str().is_empty() => p,
+            _ => Path::new("."),
+        };
+        let dir = tempfile::Builder::new()
+            .prefix(".scan-audit-report-")
+            .tempdir_in(parent.canonicalize()?)
+            .context("create a private directory beside the report path")?
+            .keep();
+        let staged = Self {
+            file: dir.join("report.json"),
+            dir,
+        };
+        let written = (|| -> Result<()> {
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options.open(&staged.file)?;
+            file.write_all(contents.as_bytes())?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        match written {
+            Ok(()) => Ok(staged),
+            Err(e) => Err(match staged.remove() {
+                Ok(()) => e.context("write the staged report"),
+                Err(c) => e.context(format!("write the staged report; {c:#}")),
+            }),
+        }
+    }
+
+    /// Link the staged file to `out`. A hard link is created atomically and
+    /// fails if anything, a dangling symlink included, is already at `out`.
+    fn publish(&self, out: &Path) -> Result<()> {
+        match fs::hard_link(&self.file, out) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(refusal(
+                "something appeared at the report path; it was left alone",
+                format!(
+                    "{} appeared after the path was checked; it was left alone",
+                    out.display()
+                ),
+            )),
+            Err(e) => Err(anyhow::Error::from(e).context(format!(
+                "publish the report at {} (it is only ever linked into place, never renamed over \
+                 an existing path)",
+                out.display()
+            ))),
+        }
+    }
+
+    /// Remove the staged file and the private directory. Anything else found
+    /// in the directory is left, and the directory removal fails.
+    fn remove(&self) -> Result<()> {
+        let file = match fs::remove_file(&self.file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(anyhow::Error::from(e).context("remove the staged report"))
+            }
+            _ => Ok(()),
+        };
+        let dir = fs::remove_dir(&self.dir).map_err(|e| {
+            anyhow::Error::from(e).context(format!(
+                "remove the private staging directory {}",
+                self.dir.display()
+            ))
+        });
+        file.and(dir)
+    }
 }
 
 /// A listing of the source tree and Git metadata, for before/after

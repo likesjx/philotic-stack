@@ -448,6 +448,8 @@ fn report_must_go_to_a_new_file_outside_every_input() {
     let err = check_output_path(&out, &db, &root).unwrap_err();
     assert!(err.to_string().contains("already exists"));
     assert!(write_new_report(&out, &db, &root, "{}").is_err());
+    assert_eq!(fs::read_to_string(&out).unwrap(), "{}");
+    assert!(staging_left(elsewhere.path()).is_empty());
 }
 
 #[test]
@@ -1100,40 +1102,157 @@ fn every_stage_after_the_baselines_is_inside_the_final_check() {
     }
 }
 
-/// Writing the report is guarded too: a change during the write is caught
-/// and the report this call wrote is removed; a file someone else put at the
-/// report path is refused and left alone.
+/// Private staging directories this crate left beside a report path.
+fn staging_left(dir: &Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".scan-audit-report-"))
+        .collect()
+}
+
+/// The report is staged privately and linked into place without replacing
+/// anything; nothing at the report path is ever removed, and the private
+/// directory never outlives the call.
 #[test]
 fn report_writing_is_checked_and_never_left_behind_on_failure() {
     let dir = tempfile::tempdir().unwrap();
     let (root, db) = seeded(dir.path());
     let elsewhere = tempfile::tempdir().unwrap();
     let intruder = root.join("docs/intruder.md");
+    let run = |out: &Path, on_stage: &dyn Fn(&'static str)| {
+        audit_scan_with(
+            &db,
+            &root,
+            &config(),
+            &AuditOptions::default(),
+            Some(out),
+            on_stage,
+        )
+    };
 
-    // An input changes while the report is written.
-    let out = elsewhere.path().join("report.json");
-    let err = audit_scan_with(
-        &db,
-        &root,
-        &config(),
-        &AuditOptions::default(),
-        Some(&out),
-        &|stage| {
-            if stage == "write" {
-                fs::write(&intruder, "changed during the write\n").unwrap();
-            }
-        },
-    )
+    // Success: a 0600 file at the path and no staging directory left.
+    let out = elsewhere.path().join("ok.json");
+    run(&out, &|_| {}).unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(&fs::read_to_string(&out).unwrap()).is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&out).unwrap();
+        assert_eq!(meta.mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 1, "the staging link was removed");
+    }
+    assert!(staging_left(elsewhere.path()).is_empty());
+
+    // An input changes while the report is staged: nothing is published.
+    let out = elsewhere.path().join("changed.json");
+    let err = run(&out, &|stage| {
+        if stage == "write" {
+            fs::write(&intruder, "changed during the write\n").unwrap();
+        }
+    })
     .unwrap_err();
     let f = failure(&err);
     assert_eq!(f.stage, "write", "{err:#}");
     assert!(!f.final_check.as_ref().expect("final check ran").zero_write);
-    assert!(!out.exists(), "the report this call wrote is removed");
+    assert!(!f.report_published && f.cleanup_error.is_none(), "{err:#}");
+    assert!(fs::symlink_metadata(&out).is_err(), "nothing was published");
+    assert!(staging_left(elsewhere.path()).is_empty());
     fs::remove_file(&intruder).unwrap();
 
-    // Another file appears at the report path after the path was checked.
+    // The old failure: an input changes and someone else's file appears at
+    // the path while the report is staged. Their file is left alone.
+    let out = elsewhere.path().join("theirs.json");
+    let err = run(&out, &|stage| {
+        if stage == "write" {
+            fs::write(&intruder, "changed during the write\n").unwrap();
+            fs::write(&out, "someone else's file\n").unwrap();
+        }
+    })
+    .unwrap_err();
+    assert_eq!(failure(&err).stage, "write", "{err:#}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "someone else's file\n");
+    assert!(staging_left(elsewhere.path()).is_empty());
+    fs::remove_file(&intruder).unwrap();
+
+    // Competing destinations appear between the check and the publish: a
+    // file, a dangling symlink and a directory. Each is left as it was.
     let files_before = tree(dir.path());
+    let file = elsewhere.path().join("file.json");
+    let err = run(&file, &|stage| {
+        if stage == "publish" {
+            fs::write(&file, "someone else's file\n").unwrap();
+        }
+    })
+    .unwrap_err();
+    let f = failure(&err);
+    assert_eq!(f.stage, "publish", "{err:#}");
+    assert!(f.final_check.as_ref().expect("final check ran").zero_write);
+    assert!(!f.report_published && f.cleanup_error.is_none(), "{err:#}");
+    assert_eq!(fs::read_to_string(&file).unwrap(), "someone else's file\n");
+    #[cfg(unix)]
+    {
+        let link = elsewhere.path().join("link.json");
+        let err = run(&link, &|stage| {
+            if stage == "publish" {
+                std::os::unix::fs::symlink("/nonexistent/target", &link).unwrap();
+            }
+        })
+        .unwrap_err();
+        assert_eq!(failure(&err).stage, "publish", "{err:#}");
+        assert_eq!(
+            fs::read_link(&link).unwrap(),
+            PathBuf::from("/nonexistent/target")
+        );
+    }
+    let sub = elsewhere.path().join("dir.json");
+    let err = run(&sub, &|stage| {
+        if stage == "publish" {
+            fs::create_dir(&sub).unwrap();
+        }
+    })
+    .unwrap_err();
+    assert_eq!(failure(&err).stage, "publish", "{err:#}");
+    assert!(fs::read_dir(&sub).unwrap().next().is_none());
+    assert!(staging_left(elsewhere.path()).is_empty());
+    assert_same_tree(&files_before, &tree(dir.path()));
+
+    // A file already at the path before the audit: refused, never touched.
     let out = elsewhere.path().join("taken.json");
+    fs::write(&out, "someone else's file\n").unwrap();
+    let err = run(&out, &|_| {}).unwrap_err();
+    assert_eq!(failure(&err).stage, "output", "{err:#}");
+    assert_eq!(fs::read_to_string(&out).unwrap(), "someone else's file\n");
+
+    // An input changes after the report is published: the audit fails, says
+    // the file was published, and leaves it.
+    let out = elsewhere.path().join("late.json");
+    let err = run(&out, &|stage| {
+        if stage == "cleanup" {
+            fs::write(&intruder, "changed after publishing\n").unwrap();
+        }
+    })
+    .unwrap_err();
+    let f = failure(&err);
+    assert_eq!(f.stage, "publish", "{err:#}");
+    assert!(f.report_published, "{err:#}");
+    assert!(!f.final_check.as_ref().expect("final check ran").zero_write);
+    assert!(format!("{err}").contains("do not use it"), "{err}");
+    assert!(out.exists(), "a published report is never removed");
+    assert!(staging_left(elsewhere.path()).is_empty());
+    fs::remove_file(&intruder).unwrap();
+}
+
+/// A failure to remove the private staging directory is returned, with the
+/// final check, never swallowed.
+#[test]
+fn cleanup_failure_is_reported_never_suppressed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = elsewhere.path().join("report.json");
+    let parent = elsewhere.path().to_path_buf();
+    let files_before = tree(dir.path());
     let err = audit_scan_with(
         &db,
         &root,
@@ -1141,17 +1260,95 @@ fn report_writing_is_checked_and_never_left_behind_on_failure() {
         &AuditOptions::default(),
         Some(&out),
         &|stage| {
-            if stage == "report" {
-                fs::write(&out, "someone else's file\n").unwrap();
+            if stage == "cleanup" {
+                // Something else lands in the private directory, so it
+                // cannot be removed.
+                let staging = staging_left(&parent);
+                assert_eq!(staging.len(), 1);
+                fs::write(parent.join(&staging[0]).join("stray"), "x").unwrap();
             }
         },
     )
     .unwrap_err();
     let f = failure(&err);
-    assert_eq!(f.stage, "write", "{err:#}");
+    assert_eq!(f.stage, "cleanup", "{err:#}");
+    assert!(f.report_published, "{err:#}");
+    assert!(f.cleanup_error.is_some(), "{err:#}");
     assert!(f.final_check.as_ref().expect("final check ran").zero_write);
-    assert_eq!(fs::read_to_string(&out).unwrap(), "someone else's file\n");
+    let text = format!("{err}");
+    assert!(text.contains("could not be removed"), "{text}");
+    assert!(!text.contains(elsewhere.path().to_str().unwrap()), "{text}");
+    assert!(out.exists(), "a published report is never removed");
+    assert_eq!(staging_left(elsewhere.path()).len(), 1, "left, and said so");
     assert_same_tree(&files_before, &tree(dir.path()));
+}
+
+/// `tracing` events on the audit's thread go nowhere but the withheld count:
+/// a caller's own subscriber never sees them, and sees its own events again
+/// once the audit returns.
+#[test]
+fn tracing_events_during_the_audit_never_reach_the_callers_subscriber() {
+    use std::sync::{Arc, Mutex};
+
+    struct Capture(Arc<Mutex<Vec<String>>>);
+    struct Fields<'a>(&'a mut String);
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!("{}={:?} ", field.name(), value));
+        }
+    }
+    impl tracing::Subscriber for Capture {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = String::new();
+            event.record(&mut Fields(&mut line));
+            self.0.lock().unwrap().push(line);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (root, db) = seeded(dir.path());
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let _caller = tracing::subscriber::set_default(Capture(seen.clone()));
+    let secret = root.join("crates/demo/src/lib.rs");
+    let report = audit_scan_with(
+        &db,
+        &root,
+        &config(),
+        &AuditOptions::default(),
+        None,
+        &|stage| {
+            if stage == "scan" {
+                tracing::warn!(path = %secret.display(), "tracing-secret-marker");
+                tracing::error!("tracing-secret-marker again");
+            }
+        },
+    )
+    .unwrap();
+    assert!(report.zero_write);
+    assert!(
+        report.scanner_warnings_withheld >= 2,
+        "{}",
+        report.scanner_warnings_withheld
+    );
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "{:?}",
+        seen.lock().unwrap()
+    );
+    tracing::warn!("control-after-audit");
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1, "{seen:?}");
+    assert!(seen[0].contains("control-after-audit"));
 }
 
 /// The private directory's parent is checked before anything is created: with
