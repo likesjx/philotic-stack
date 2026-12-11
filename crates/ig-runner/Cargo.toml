@@ -1,0 +1,32 @@
+[package]
+name = "ig-runner"
+version = "0.1.0"
+edition = "2024"
+description = "IntelliGraph runner guest: serves ig.task.read v1 {id, revision, status} from a read-only graph store"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ig-runner"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+blake3 = "1"
+datasource = { path = "../datasource" }
+philotic-client = { path = "../philotic-client" }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.42", features = ["macros", "rt-multi-thread"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+
+# Clippy ratchet: this crate is warning-free and must stay that way.
+[lints]
+workspace = true

@@ -3,7 +3,7 @@
 //! an in-memory runtime stub, no real sockets.
 
 use crate::auth::{AllotmentTracker, VaultHashCache, VaultResolver};
-use crate::protocol::JsonRpcRequest;
+use crate::protocol::{JsonRpcRequest, error_code};
 use crate::routing::{new_shared_endpoint_table, new_shared_table};
 use crate::server;
 #[cfg(unix)]
@@ -1299,7 +1299,14 @@ fn spawn_stub_hotel(
                                     "runner_tool",
                                     Some(json!({"name":"ig.task.read","version":1,
                                         "description":"exact task read","read_only":true,
-                                        "input_schema":{"type":"object"}})),
+                                        "input_schema":{"type":"object",
+                                            "additionalProperties":false,
+                                            "required":["task_ref"],
+                                            "properties":{
+                                                "task_ref":{"type":"string","minLength":1,
+                                                    "maxLength":200},
+                                                "expected_revision":{"type":"integer",
+                                                    "minimum":1}}}})),
                                 )
                             } else {
                                 IpcResponse::error("runner_tool", "RUNNER_TOOL_UNAVAILABLE", "no")
@@ -1383,7 +1390,12 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
             !env.content.contains("good"),
             "bearer stays out of the task body"
         );
-        DispatchOutcome::Ok(json!({"id":"task:x","revision":1,"status":"open"}).to_string())
+        // The runner's datasource envelope, with keys the projection drops.
+        DispatchOutcome::Ok(
+            json!({"status":"success","data":{"id":"task:x","revision":1,"status":"open",
+                "owner":"priti","properties":{"x":1}}})
+            .to_string(),
+        )
     });
     let (status, body) = call(
         &h.state,
@@ -1396,7 +1408,161 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
+    assert!(body.get("error").is_none(), "{body}");
     assert!(body["result"]["isError"].is_null(), "{body}");
+    assert_eq!(
+        body["result"]["structuredContent"],
+        json!({"id":"task:x","revision":1,"status":"open"}),
+        "exact v1 projection, never passthrough"
+    );
+}
+
+#[tokio::test]
+async fn ig_task_read_not_readable_is_permission_denied_without_a_challenge() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, _) = spawn_stub_hotel(dir.path());
+    let mut h = ig_harness(socket);
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    h.spawn_stub(|_| {
+        DispatchOutcome::Ok(json!({"status":"success","data":{"error":"not_readable"}}).to_string())
+    });
+    let resp = server::dispatch_resource_rpc(
+        &h.state,
+        rpc(
+            "tools/call",
+            json!({"name":"ig.task.read","arguments":{"task_ref":"task:x","expected_revision":1}}),
+        ),
+        Some("Bearer good"),
+        "/intelligraph/mcp",
+    )
+    .await;
+    assert_eq!(resp.status().as_u16(), 200);
+    assert!(resp.headers().get("www-authenticate").is_none());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
+        .await
+        .unwrap();
+    let body: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(body["error"]["code"], error_code::PERMISSION_DENIED);
+    assert_eq!(body["error"]["message"], "task not readable");
+    assert!(body.get("result").is_none(), "{body}");
+}
+
+async fn resource_call(
+    state: &SharedState,
+    req: JsonRpcRequest,
+    auth: Option<&str>,
+    path: &str,
+) -> (u16, Option<String>, Value) {
+    let resp = server::dispatch_resource_rpc(state, req, auth, path).await;
+    let status = resp.status().as_u16();
+    let challenge = resp
+        .headers()
+        .get("www-authenticate")
+        .map(|v| v.to_str().unwrap().to_owned());
+    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    (
+        status,
+        challenge,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
+#[tokio::test]
+async fn intelligraph_route_serves_only_its_own_resource_tools() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, seen) = spawn_stub_hotel(dir.path());
+    let mut vault = HashMap::new();
+    let grant = bearer_grant("good", &mut vault);
+    let mut h = ig_harness(socket);
+    Arc::get_mut(&mut h.state).unwrap().vault = Box::new(MapVault(vault));
+    let bearer_tool = echo_tool(
+        "echo",
+        Some(McpAuthScheme::BearerToken {
+            grants: vec![grant],
+        }),
+    );
+    h.set_endpoint(endpoint_with(vec![ig_tool(), bearer_tool], None))
+        .await;
+
+    // tools/list on the resource lists ig.task.read only, even though the
+    // same bearer also opens the echo tool on /mcp.
+    let (status, _, listed) = resource_call(
+        &h.state,
+        rpc("tools/list", json!({})),
+        Some("Bearer good"),
+        "/intelligraph/mcp",
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    let names: Vec<_> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(names, vec!["ig.task.read"]);
+    let (_, plain) = call(
+        &h.state,
+        rpc("tools/list", json!({})),
+        Some("Bearer good"),
+        false,
+    )
+    .await;
+    assert_eq!(plain["result"]["tools"].as_array().unwrap().len(), 2);
+
+    // Calling another tool through the resource path is TOOL_NOT_FOUND
+    // before any hotel or runner request.
+    let before = seen.lock().await.len();
+    let (status, _, refused) = resource_call(
+        &h.state,
+        rpc("tools/call", json!({"name":"echo","arguments":{"q":"x"}})),
+        Some("Bearer good"),
+        "/intelligraph/mcp",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(refused["error"]["code"], error_code::TOOL_NOT_FOUND);
+    assert_eq!(seen.lock().await.len(), before, "no hotel call");
+
+    // An unknown resource path is not served at all.
+    let (status, _, _) = resource_call(
+        &h.state,
+        rpc("tools/list", json!({})),
+        Some("Bearer good"),
+        "/lifegraph/mcp",
+    )
+    .await;
+    assert_eq!(status, 404);
+}
+
+#[tokio::test]
+async fn intelligraph_route_challenges_with_its_own_metadata() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, _) = spawn_stub_hotel(dir.path());
+    let h = ig_harness(socket);
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    for auth in [None, Some("Bearer not-vouched")] {
+        let (status, challenge, _) = resource_call(
+            &h.state,
+            rpc(
+                "tools/call",
+                json!({"name":"ig.task.read",
+                    "arguments":{"task_ref":"task:x","expected_revision":1}}),
+            ),
+            auth,
+            "/intelligraph/mcp",
+        )
+        .await;
+        assert_eq!(status, 401, "{auth:?}");
+        assert_eq!(
+            challenge.as_deref(),
+            Some(
+                "Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource/intelligraph/mcp\""
+            )
+        );
+    }
 }
 
 #[tokio::test]

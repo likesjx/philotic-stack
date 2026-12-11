@@ -1,0 +1,187 @@
+//! `ig.task.read` v1 projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
+//!
+//! The runner's answer never reaches the client as is. It is projected to the
+//! exact v1 shape, or to one of three fixed answers:
+//!
+//! - `{id, revision, status}` → a result whose `structuredContent` and single
+//!   text item are that object and nothing else;
+//! - `revision_conflict` → a result with `isError: true` and
+//!   `structuredContent {error, current_revision}`;
+//! - `not_readable` (no grant, no such task, caller refused) → JSON-RPC
+//!   `PERMISSION_DENIED` "task not readable";
+//! - anything else, including a runner failure → JSON-RPC `DISPATCH_ERROR`
+//!   with a fixed message, so no runner text leaks.
+//!
+//! `mcp_call_result_passthrough` is never applied to this tool.
+
+use crate::protocol::{JsonRpcResponse, error_code};
+use crate::server::DispatchOutcome;
+use serde_json::{Map, Value, json};
+use tracing::info;
+
+pub(crate) const TOOL: &str = "ig.task.read";
+pub(crate) const VERSION: u32 = 1;
+pub(crate) const NOT_READABLE: &str = "task not readable";
+const READ_FAILED: &str = "task read failed";
+const SHAPE: [&str; 3] = ["id", "revision", "status"];
+
+fn tool_result(structured: Value, is_error: bool) -> Value {
+    let mut result = json!({
+        "content": [{"type": "text", "text": structured.to_string()}],
+        "structuredContent": structured,
+    });
+    if is_error {
+        result["isError"] = json!(true);
+    }
+    result
+}
+
+fn positive(value: Option<&Value>) -> Option<u64> {
+    value.and_then(Value::as_u64).filter(|n| *n >= 1)
+}
+
+/// Project one terminal runner outcome for `ig.task.read` v1.
+pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
+    let failed = |id: Value, why: &str| {
+        info!(event = "ig_task_read_projection", outcome = why);
+        JsonRpcResponse::err(id, error_code::DISPATCH_ERROR, READ_FAILED)
+    };
+    let content = match outcome {
+        DispatchOutcome::Ok(content) => content,
+        DispatchOutcome::Err(_) => return failed(id, "runner_error"),
+    };
+    // A datasource runner answers {"status":"success","data":<answer>}.
+    let Some(data) = serde_json::from_str::<Value>(&content)
+        .ok()
+        .filter(|envelope| envelope["status"] == "success")
+        .and_then(|mut envelope| envelope.get_mut("data").map(Value::take))
+    else {
+        return failed(id, "malformed_envelope");
+    };
+    let Some(answer) = data.as_object() else {
+        return failed(id, "malformed_answer");
+    };
+
+    match answer.get("error").and_then(Value::as_str) {
+        Some("not_readable") => {
+            info!(event = "ig_task_read_projection", outcome = "not_readable");
+            return JsonRpcResponse::err(id, error_code::PERMISSION_DENIED, NOT_READABLE);
+        }
+        Some("revision_conflict") => {
+            let Some(current) = positive(answer.get("current_revision")) else {
+                return failed(id, "malformed_conflict");
+            };
+            info!(
+                event = "ig_task_read_projection",
+                outcome = "revision_conflict"
+            );
+            return JsonRpcResponse::ok(
+                id,
+                tool_result(
+                    json!({"error": "revision_conflict", "current_revision": current}),
+                    true,
+                ),
+            );
+        }
+        Some(_) => return failed(id, "unknown_error"),
+        None => {}
+    }
+
+    let (Some(task_id), Some(revision), Some(status)) = (
+        answer.get("id").and_then(Value::as_str),
+        positive(answer.get("revision")),
+        answer.get("status").and_then(Value::as_str),
+    ) else {
+        return failed(id, "malformed_answer");
+    };
+    let mut projected = Map::new();
+    projected.insert("id".into(), json!(task_id));
+    projected.insert("revision".into(), json!(revision));
+    projected.insert("status".into(), json!(status));
+    let dropped = answer
+        .keys()
+        .filter(|k| !SHAPE.contains(&k.as_str()))
+        .count();
+    info!(
+        event = "ig_task_read_projection",
+        outcome = "ok",
+        projection_dropped_keys = dropped
+    );
+    JsonRpcResponse::ok(id, tool_result(Value::Object(projected), false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok(data: Value) -> DispatchOutcome {
+        DispatchOutcome::Ok(json!({"status": "success", "data": data}).to_string())
+    }
+
+    fn body(resp: JsonRpcResponse) -> Value {
+        serde_json::to_value(resp).unwrap()
+    }
+
+    #[test]
+    fn answer_is_exactly_id_revision_status() {
+        let resp = body(project(
+            json!(1),
+            ok(json!({"id": "task:a", "revision": 3, "status": "open",
+                "title": "t", "owner": "o", "properties": {"x": 1}})),
+        ));
+        let want = json!({"id": "task:a", "revision": 3, "status": "open"});
+        assert_eq!(resp["result"]["structuredContent"], want);
+        assert_eq!(resp["result"]["content"].as_array().unwrap().len(), 1);
+        let text: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(text, want);
+        assert!(resp["result"].get("isError").is_none());
+        assert!(resp.get("error").is_none(), "result-only: {resp}");
+    }
+
+    #[test]
+    fn revision_conflict_is_a_business_result() {
+        let resp = body(project(
+            json!(1),
+            ok(json!({"error": "revision_conflict", "current_revision": 4, "leak": 1})),
+        ));
+        assert_eq!(resp["result"]["isError"], true);
+        assert_eq!(
+            resp["result"]["structuredContent"],
+            json!({"error": "revision_conflict", "current_revision": 4})
+        );
+        assert!(resp.get("error").is_none());
+    }
+
+    #[test]
+    fn not_readable_is_one_permission_denied_message() {
+        let resp = body(project(json!(1), ok(json!({"error": "not_readable"}))));
+        assert_eq!(resp["error"]["code"], error_code::PERMISSION_DENIED);
+        assert_eq!(resp["error"]["message"], NOT_READABLE);
+        assert!(resp.get("result").is_none(), "error-only: {resp}");
+    }
+
+    #[test]
+    fn everything_else_fails_closed_without_runner_text() {
+        let cases = [
+            DispatchOutcome::Err("provider failed: /secret/path missing".into()),
+            DispatchOutcome::Ok("not json".into()),
+            DispatchOutcome::Ok(json!({"status": "error", "data": {}}).to_string()),
+            DispatchOutcome::Ok(
+                json!({"content": [{"type": "text", "text": "raw"}], "isError": false}).to_string(),
+            ),
+            ok(json!({"id": "task:a", "revision": 0, "status": "open"})),
+            ok(json!({"id": "task:a", "revision": "3", "status": "open"})),
+            ok(json!({"id": "task:a", "status": "open"})),
+            ok(json!({"error": "revision_conflict"})),
+            ok(json!({"error": "other"})),
+            ok(json!(["task:a"])),
+        ];
+        for outcome in cases {
+            let resp = body(project(json!(1), outcome));
+            assert_eq!(resp["error"]["code"], error_code::DISPATCH_ERROR, "{resp}");
+            assert_eq!(resp["error"]["message"], READ_FAILED);
+            assert!(resp.get("result").is_none());
+        }
+    }
+}

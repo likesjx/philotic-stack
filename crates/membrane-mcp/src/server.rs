@@ -198,6 +198,10 @@ pub fn build_router(state: SharedState) -> Router {
             get(resource_metadata_for_path),
         )
         .route("/mcp", post(handle_mcp).get(handle_mcp_sse))
+        // One OAuth protected resource per path, e.g. `/intelligraph/mcp`.
+        // Serves only the tools bound to that resource; nothing else is
+        // listed or callable there.
+        .route("/:resource/mcp", post(handle_resource_mcp))
         .route("/health", get(handle_health))
         .with_state(state)
 }
@@ -381,6 +385,107 @@ async fn handle_mcp(
     dispatch_rpc(&state, req, auth_header, is_loopback).await
 }
 
+/// Path part of an `https://host/path` resource URL.
+fn resource_path(resource: &str) -> Option<&str> {
+    let rest = resource.strip_prefix("https://")?;
+    rest.find('/').map(|slash| &rest[slash..])
+}
+
+async fn handle_resource_mcp(
+    State(state): State<SharedState>,
+    axum::extract::Path(resource): axum::extract::Path<String>,
+    headers: HeaderMap,
+    axum::Json(req): axum::Json<JsonRpcRequest>,
+) -> axum::response::Response {
+    let auth_header = headers.get("authorization").and_then(|v| v.to_str().ok());
+    dispatch_resource_rpc(&state, req, auth_header, &format!("/{resource}/mcp")).await
+}
+
+/// JSON-RPC dispatch scoped to one OAuth protected resource. The path picks
+/// the resource from the provisioned endpoint's `oauth_resource` bindings;
+/// `tools/list` and `tools/call` see only the runner tools bound to it, and a
+/// refusal challenges with that resource's own metadata. Callers here are
+/// never loopback: every call is admitted by the hotel from the bearer.
+pub(crate) async fn dispatch_resource_rpc(
+    state: &SharedState,
+    req: JsonRpcRequest,
+    auth_header: Option<&str>,
+    path: &str,
+) -> axum::response::Response {
+    let bindings = oauth_resource_bindings(state).await;
+    let Some(binding) = bindings
+        .iter()
+        .find(|b| resource_path(&b.resource) == Some(path))
+        .cloned()
+    else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let in_scope: Vec<String> = {
+        let endpoint = state.endpoint_table.read().await;
+        endpoint
+            .config()
+            .map(|config| {
+                config
+                    .tools
+                    .iter()
+                    .filter(|tool| {
+                        is_runner_tool(tool)
+                            && matches!(config.effective_auth(tool),
+                                McpAuthScheme::OAuthResource(b) if b.resource == binding.resource)
+                    })
+                    .map(|tool| tool.name.clone())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let method = req.method.clone();
+    if method == "tools/call" {
+        let name = req
+            .params
+            .as_ref()
+            .and_then(|p| p.get("name"))
+            .and_then(Value::as_str);
+        if !name.is_some_and(|name| in_scope.iter().any(|t| t == name)) {
+            let id = req.id.clone().unwrap_or(Value::Null);
+            return axum::Json(JsonRpcResponse::err(
+                id,
+                error_code::TOOL_NOT_FOUND,
+                "tool not found",
+            ))
+            .into_response();
+        }
+    }
+
+    let response = dispatch_rpc(state, req, auth_header, false).await;
+    let (mut parts, body) = response.into_parts();
+    if parts.status == StatusCode::UNAUTHORIZED {
+        parts.headers.remove("www-authenticate");
+        if let Some(value) = oauth_metadata_url(&binding.resource).and_then(|url| {
+            HeaderValue::from_str(&format!("Bearer resource_metadata=\"{url}\"")).ok()
+        }) {
+            parts.headers.insert("www-authenticate", value);
+        }
+    }
+    if method != "tools/list" || parts.status != StatusCode::OK {
+        return axum::response::Response::from_parts(parts, body);
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, 4 << 20).await else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    let Ok(mut listed) = serde_json::from_slice::<Value>(&bytes) else {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    };
+    if let Some(tools) = listed["result"]["tools"].as_array_mut() {
+        tools.retain(|tool| {
+            tool["name"]
+                .as_str()
+                .is_some_and(|name| in_scope.iter().any(|t| t == name))
+        });
+    }
+    parts.headers.remove(axum::http::header::CONTENT_LENGTH);
+    (parts, axum::Json(listed)).into_response()
+}
+
 /// Full JSON-RPC dispatch for one request: ingress fence, notification
 /// handling, then method routing. Split from the axum handler so the dispatch
 /// surface is testable across fence tiers × auth schemes × source addresses
@@ -495,11 +600,11 @@ pub(crate) async fn dispatch_rpc(
         }
         return (StatusCode::UNAUTHORIZED, headers, axum::Json(resp)).into_response();
     }
-    if resp
-        .error
-        .as_ref()
-        .is_some_and(|e| e.code == error_code::PERMISSION_DENIED)
-    {
+    // An ig.task.read record denial is an answer, not a sign-in problem: it
+    // never challenges, or a client would loop back through sign-in.
+    if resp.error.as_ref().is_some_and(|e| {
+        e.code == error_code::PERMISSION_DENIED && e.message != crate::ig_task_read::NOT_READABLE
+    }) {
         if let Some(c) = native_oauth(state) {
             let mut headers = HeaderMap::new();
             if let Ok(value) =
@@ -862,20 +967,52 @@ async fn await_dispatch_outcome(
     rx: oneshot::Receiver<DispatchOutcome>,
     transform_ok: impl FnOnce(&str) -> Value,
 ) -> JsonRpcResponse {
-    match tokio::time::timeout(timeout, rx).await {
-        Ok(Ok(DispatchOutcome::Ok(content))) => {
+    match receive_outcome(
+        state,
+        &id,
+        tool_name,
+        turn_id,
+        timeout,
+        requires_approval,
+        rx,
+    )
+    .await
+    {
+        Ok(DispatchOutcome::Ok(content)) => {
             let value = transform_ok(&content);
             let result = mcp_call_result_passthrough(&value)
                 .unwrap_or_else(|| serde_json::to_value(ToolCallResult::json(value)).unwrap());
             JsonRpcResponse::ok(id, result)
         }
-        Ok(Ok(DispatchOutcome::Err(message))) => JsonRpcResponse::ok(
+        Ok(DispatchOutcome::Err(message)) => JsonRpcResponse::ok(
             id,
             serde_json::to_value(ToolCallResult::error(message)).unwrap(),
         ),
+        Err(response) => response,
+    }
+}
+
+/// Wait for a dispatched call's terminal outcome. Transport failures and
+/// timeouts come back as the JSON-RPC error to send; the caller maps a real
+/// outcome onto its own result shape.
+async fn receive_outcome(
+    state: &SharedState,
+    id: &Value,
+    tool_name: &str,
+    turn_id: &str,
+    timeout: Duration,
+    requires_approval: bool,
+    rx: oneshot::Receiver<DispatchOutcome>,
+) -> Result<DispatchOutcome, JsonRpcResponse> {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => {
             warn!(tool = tool_name, %turn_id, "pending oneshot sender dropped");
-            JsonRpcResponse::err(id, error_code::DISPATCH_ERROR, "IPC connection lost")
+            Err(JsonRpcResponse::err(
+                id.clone(),
+                error_code::DISPATCH_ERROR,
+                "IPC connection lost",
+            ))
         }
         Err(_) => {
             {
@@ -887,15 +1024,19 @@ async fn await_dispatch_outcome(
                 buffers.remove(turn_id);
             }
             warn!(tool = tool_name, %turn_id, requires_approval, "dispatch timed out");
-            if requires_approval {
+            Err(if requires_approval {
                 JsonRpcResponse::err(
-                    id,
+                    id.clone(),
                     error_code::APPROVAL_REQUIRED,
                     "operator approval was not granted within the approval window",
                 )
             } else {
-                JsonRpcResponse::err(id, error_code::DISPATCH_ERROR, "tool call timed out")
-            }
+                JsonRpcResponse::err(
+                    id.clone(),
+                    error_code::DISPATCH_ERROR,
+                    "tool call timed out",
+                )
+            })
         }
     }
 }
@@ -1074,6 +1215,12 @@ async fn handle_tools_call(
         // Pre-approval rules are the only approval bypass. Loopback callers get
         // no special treatment: the provisioning turn is the authorization event,
         // and local processes are not implicitly the operator.
+        // ig.task.read is served only at the version the projection knows.
+        let projected_ig_task_read = tool_name == crate::ig_task_read::TOOL;
+        if projected_ig_task_read && runner_tool_version != Some(crate::ig_task_read::VERSION) {
+            return JsonRpcResponse::err(id, error_code::TOOL_NOT_FOUND, "runner tool unavailable");
+        }
+
         let requires_approval = !preapproved;
         let timeout = if requires_approval {
             APPROVAL_TIMEOUT
@@ -1315,6 +1462,23 @@ async fn handle_tools_call(
             return JsonRpcResponse::err(id, error_code::DISPATCH_ERROR, "IPC send failed");
         }
 
+        if projected_ig_task_read {
+            // Contract-exact projection; never the generic passthrough.
+            return match receive_outcome(
+                state,
+                &id,
+                tool_name,
+                &turn_id,
+                timeout,
+                requires_approval,
+                rx,
+            )
+            .await
+            {
+                Ok(outcome) => crate::ig_task_read::project(id, outcome),
+                Err(response) => response,
+            };
+        }
         let mut response = await_dispatch_outcome(
             state,
             id,

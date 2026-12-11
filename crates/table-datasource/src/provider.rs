@@ -532,6 +532,7 @@ mod tests {
             query: query.map(str::to_string),
             parameters: params,
             identity: json!({}),
+            trust: None,
         }
     }
 
