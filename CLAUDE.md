@@ -19,9 +19,10 @@ Every session MUST begin with these steps in order:
 When starting work on a specific proposal or seam, use the graph workflow:
 - `graph_next_task` → find the highest-priority unclaimed work
 - `graph_context_for` → load proposal + seams + code + verification + diagram in one call
-- `session_start` → claim the work so other agents see it on the dashboard
 - `graph_impact` → check blast radius before committing
-- `session_close` → release the claim when done
+- `graph_decide` → record the outcome; the session receipt stays local
+
+Claude sessions do not call `session_start`, `session_activity` or `session_close`. `session_start` opens a workstream per seam, `session_close` closes that whole linked workstream (even if another session is still working it) and adds the session's usage to it again on every close, and `session_activity` adds usage on every call. The unattended graph runner is the one exception: it reports `session_activity` on its own session only (see `$graph-task-runner`).
 
 If `just session-start` cannot recover Muninn, alert the user/operator immediately and apply the recovery/defer path above. Pause dependent actions; preserve already-approved independent scope and its recheck trigger.
 

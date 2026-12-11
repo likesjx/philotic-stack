@@ -127,7 +127,7 @@ class GuidanceContract(unittest.TestCase):
                 "Muninn remains the default continuity mechanism",
                 "write only the durable memory delta directly from the main agent thread",
                 "Do not delegate these final writes to a background subagent",
-                "If a session was started and its closure is authorized/available, close that session",
+                "Check that this session's outcome was recorded with `graph_decide`",
                 "Do not store transcripts, noisy logs",
                 "do not duplicate a confirmed hook delivery",
             ],

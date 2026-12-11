@@ -1,6 +1,6 @@
 ---
 name: graph-intelligence
-description: HIGH PRIORITY. Use the project graph as the primary orientation and context source at session start, before any code change, and before any proposal or status change. Covers graph_status, graph_digest, graph_next_task, graph_context_for, graph_impact, session_start/close, and graph_decide. Query the graph before reading raw files, and record decisions after completing work.
+description: HIGH PRIORITY. Use the project graph as the primary orientation and context source at session start, before any code change, and before any proposal or status change. Covers graph_status, graph_digest, graph_next_task, graph_context_for, graph_impact, and graph_decide (Claude sessions do not call session_start, session_activity or session_close). Query the graph before reading raw files, and record decisions after completing work.
 ---
 
 # Graph Intelligence Skill
@@ -26,23 +26,24 @@ This is the standard flow for an agent picking up and completing work:
 ```
 1. graph_next_task           → scored recommendation for highest-priority unclaimed work
 2. graph_context_for         → one-call context: proposal body + seams + code + verification + diagram + conflict check
-3. session_start             → claim the work, visible on dashboard
-4. ... do the work ...
-5. graph_impact              → blast-radius analysis: file → proposals → seams → tests
-6. graph_advance_verification → move SVER state (e.g. proposed → test-green)
-7. graph_decide              → record what you did and why
-8. session_close             → release claim, visible on dashboard
+3. ... do the work ...
+4. graph_impact              → blast-radius analysis: file → proposals → seams → tests
+5. graph_advance_verification → move SVER state (e.g. proposed → test-green)
+6. graph_decide              → record what you did and why; the session receipt stays local
 ```
 
-The flow ends at `session_close`. Do not scan afterwards — see
+The flow ends at `graph_decide`. Do not scan afterwards — see
 [Scan Policy](#scan-policy-manual-only).
 
-⚠️ **CRITICAL**: Before calling `session_start`, you MUST verify the seam exists and follow the full session protocol. See the `session-hygiene` skill for the complete agent session protocol. Failure to follow this protocol creates orphaned workstreams and breaks the coordination system.
+⚠️ **Claude sessions do not call `session_start`, `session_activity` or `session_close`.**
+`session_start` opens a workstream per seam, `session_close` closes that whole linked workstream (even if another session is still working it) and adds the session's usage to it again on every close, and `session_activity` adds usage on every call. Record the outcome with `graph_decide` instead. The unattended graph runner
+is the one exception: it reports `session_activity` on its own session only (see
+`graph-task-runner`). See `session-hygiene` for the details.
 
 Use `graph_agent_dashboard` at any time to see who else is working and on what.
 
 **Telemetry**: for seam-scoped implementation slices, prefer a measured harness
-trial over a bare `session_start` — `just harness-trial-start <seam-id>` claims
+trial — `just harness-trial-start <seam-id>` claims
 the work AND records per-slice tokens/elapsed/lines telemetry; close it at
 slice end with `just harness-trial-close completed <verification-level>`.
 Mechanics live in the `sver-harness` skill.
@@ -92,11 +93,13 @@ If the graph server is running (`just intel-graph-start`), these MCP tools are a
 
 ### Session Lifecycle
 
-| Tool | Use When |
+Claude sessions do not call these three; see the rule under Recommended Agent Workflow.
+
+| Tool | What it does |
 |---|---|
-| `session_start` | Claim a workstream — creates Session + Workstream nodes, links to seam/proposal |
-| `session_activity` | Report progress during work (files touched, phase changes) |
-| `session_close` | Release the workstream claim when done |
+| `session_start` | Creates Session + Workstream nodes, one workstream per seam, linked to the seam/proposal |
+| `session_activity` | Adds progress and usage to the session on every call (the graph runner uses it on its own session only) |
+| `session_close` | Closes the session and its whole linked workstream, adding the session's usage to it again on every close |
 
 ### Mutation & Decisions
 
@@ -200,12 +203,12 @@ approval exists for the target — manual for the first ~10 ideas):
    (and triage any pending ideas the bootstrap sweep surfaced — see Idea Sweep)
 2. **Pick work**: `graph_next_task` → scored recommendation with conflict check
 3. **Load context**: `graph_context_for` → proposal + seams + code + diagram in one call
-4. **Claim**: `session_start` → register your session against the target seam/proposal
-5. **Work**: Make your changes, use `graph_snippet` and `graph_node` as needed
-6. **Check impact**: `graph_impact` → see what your changes affect
-7. **Record**: `graph_decide` → trace what you did and why
-8. **Advance verification**: `graph_advance_verification` → move SVER state
-9. **Release**: `session_close` → release the workstream claim
+4. **Work**: Make your changes, use `graph_snippet` and `graph_node` as needed
+5. **Check impact**: `graph_impact` → see what your changes affect
+6. **Record**: `graph_decide` → trace what you did and why; the session receipt stays local
+7. **Advance verification**: `graph_advance_verification` → move SVER state
+
+Claude sessions do not claim with `session_start` or release with `session_close`.
 
 Do not rescan at the end of a session: agents never run graph scans
 ([Scan Policy](#scan-policy-manual-only)).
