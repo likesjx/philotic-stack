@@ -11,9 +11,14 @@
 //!
 //! Interim (v1) record grant: until the Hotel runs the record-grant check
 //! (contract section 5, row 10), the runner does it, default-deny, from a
-//! root-managed grant file. Every refusal, whether the task is missing or not
-//! granted, returns the same `not_readable` answer, so a caller cannot learn
-//! whether a task exists.
+//! root-managed grant file. The file is for UAT only, on the owner's own
+//! tasks, and retires when the shared record-grant design replaces it. Every
+//! refusal, whether the task is missing or not granted, returns the same
+//! `not_readable` answer, so a caller cannot learn whether a task exists.
+//!
+//! `revision` is a count of recorded changes to the task (1 plus the
+//! mutations that target it). It is shown only as that count: it does not
+//! prove the answer is fresh, and a read does not have to supply it.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -42,14 +47,15 @@ pub fn task_read_descriptor() -> RunnerToolDescriptor {
         name: TOOL.into(),
         version: VERSION,
         read_only: true,
-        description: "Read one IntelliGraph task you have been granted: its id, revision and \
-                      status. Pass the revision you expect; a different current revision \
-                      answers revision_conflict."
+        description: "Read one IntelliGraph task you have been granted: its id, status and \
+                      revision. The revision counts the task's recorded changes; it is not \
+                      proof that the answer is fresh. expected_revision is optional: if you \
+                      pass it and the count differs, the answer is revision_conflict."
             .into(),
         input_schema: json!({
             "type": "object",
             "additionalProperties": false,
-            "required": ["task_ref", "expected_revision"],
+            "required": ["task_ref"],
             "properties": {
                 "task_ref": {"type": "string", "minLength": 1, "maxLength": MAX_TASK_REF},
                 "expected_revision": {"type": "integer", "minimum": 1}
@@ -64,7 +70,8 @@ pub fn task_read_descriptor() -> RunnerToolDescriptor {
 #[serde(deny_unknown_fields)]
 struct Input {
     task_ref: String,
-    expected_revision: u64,
+    #[serde(default)]
+    expected_revision: Option<u64>,
 }
 
 fn parse_input(parameters: &Value) -> Result<Input> {
@@ -73,7 +80,7 @@ fn parse_input(parameters: &Value) -> Result<Input> {
     anyhow::ensure!(
         !input.task_ref.is_empty()
             && input.task_ref.chars().count() <= MAX_TASK_REF
-            && input.expected_revision >= 1,
+            && input.expected_revision.is_none_or(|revision| revision >= 1),
         "{CONTRACT_ERROR_MARKER} invalid ig.task.read arguments"
     );
     Ok(input)
@@ -157,8 +164,8 @@ impl GraphStore {
     }
 
     /// One task node by exact id. Revision v1 is 1 plus the number of
-    /// recorded mutations that target the node, so every recorded change
-    /// moves it. (Pending Mina's schema decision on a stored revision.)
+    /// recorded mutations that target the node: a change count, not a
+    /// freshness proof. (A shared revision design is pending.)
     pub fn read_task(&self, id: &str) -> Result<Option<TaskRecord>> {
         use rusqlite::{OpenFlags, OptionalExtension};
         let conn = rusqlite::Connection::open_with_flags(
@@ -229,7 +236,8 @@ impl TaskReadProvider {
     }
 
     /// The whole decision, in contract order: caller, record grant, existence,
-    /// then revision. Revision conflict is reported only after the grant.
+    /// then revision. Revision conflict is reported only after the grant, and
+    /// only when the caller passed an expected revision.
     pub fn answer(&self, task: &DatasourceTask) -> Result<Value> {
         anyhow::ensure!(task.kind.as_str() == TOOL, "ig runner serves only {TOOL}");
         let input = parse_input(&task.parameters)?;
@@ -255,7 +263,10 @@ impl TaskReadProvider {
         let Some(record) = self.store.read_task(&input.task_ref)? else {
             return Ok(not_readable("missing"));
         };
-        if record.revision != input.expected_revision {
+        if input
+            .expected_revision
+            .is_some_and(|expected| expected != record.revision)
+        {
             info!(event = "ig_task_read", outcome = "revision_conflict", %task_ref);
             return Ok(json!({"error": REVISION_CONFLICT, "current_revision": record.revision}));
         }

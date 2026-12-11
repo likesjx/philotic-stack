@@ -1301,7 +1301,7 @@ fn spawn_stub_hotel(
                                         "description":"exact task read","read_only":true,
                                         "input_schema":{"type":"object",
                                             "additionalProperties":false,
-                                            "required":["task_ref","expected_revision"],
+                                            "required":["task_ref"],
                                             "properties":{
                                                 "task_ref":{"type":"string","minLength":1,
                                                     "maxLength":200},

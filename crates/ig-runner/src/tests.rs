@@ -78,7 +78,7 @@ fn descriptor_is_a_valid_read_only_advertisement() {
     .validate()
     .unwrap();
     for bad in [
-        json!({"task_ref": "task:alpha"}),
+        json!({}),
         json!({"task_ref": "", "expected_revision": 1}),
         json!({"task_ref": "task:alpha", "expected_revision": 0}),
         json!({"task_ref": "task:alpha", "expected_revision": 1, "extra": true}),
@@ -89,6 +89,43 @@ fn descriptor_is_a_valid_read_only_advertisement() {
         descriptor
             .validate_arguments(&json!({"task_ref": "task:alpha", "expected_revision": 3}))
             .is_ok()
+    );
+    // The revision is a change count, not a freshness proof: reads need not pass it.
+    assert!(
+        descriptor
+            .validate_arguments(&json!({"task_ref": "task:alpha"}))
+            .is_ok()
+    );
+}
+
+fn call_without_revision(trust: Option<Value>, task_ref: &str) -> DatasourceTask {
+    let mut payload = json!({"action": "execute_tool", "tool_name": TOOL,
+        "arguments": {"task_ref": task_ref}});
+    if let Some(trust) = trust {
+        payload["trust"] = trust;
+    }
+    DatasourceTask::from_value(&payload).unwrap()
+}
+
+#[test]
+fn a_read_without_an_expected_revision_answers_the_current_count() {
+    let f = fixture(grant(&["task:alpha"], NOW + 60));
+    let p = provider(&f);
+    assert_eq!(
+        p.answer(&call_without_revision(Some(trust()), "task:alpha"))
+            .unwrap(),
+        json!({"id": "task:alpha", "revision": 3, "status": "open"})
+    );
+    // Without a grant it is the same single denial.
+    assert_eq!(
+        p.answer(&call_without_revision(Some(trust()), "task:beta"))
+            .unwrap(),
+        json!({"error": NOT_READABLE})
+    );
+    assert_eq!(
+        p.answer(&call_without_revision(None, "task:alpha"))
+            .unwrap(),
+        json!({"error": NOT_READABLE})
     );
 }
 
