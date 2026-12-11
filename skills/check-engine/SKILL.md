@@ -112,8 +112,7 @@ Check for:
 If unavailable or graph access is prohibited/outside scope, do not start it or probe it; record graph checks and writes as not run/deferred with owner and recheck.
 
 Also check:
-- Was a `session_start` called at the beginning of this session? If not, distinguish a process gap from an intentional scoped defer.
-- Was this session's `session_close` called? If a session was started and its closure is authorized/available, close that session; otherwise record the exact deferred closure or “not applicable: no session started.” Do not close unrelated sessions.
+- Claude sessions do not call `session_start`, `session_activity` or `session_close` (see `session-hygiene`). Check that this session's outcome was recorded with `graph_decide`, or record it as deferred with owner and recheck. If a session was opened anyway, report it; do not close it or any other session without the operator's authorization for that exact scope.
 - Were test runs recorded? If recording and the recipe's checks are authorized/available, use `just test-and-record`; otherwise report actual local test results and graph recording as not run/deferred. Do not rerun prohibited tests merely to populate the graph.
 
 ## Output Format
@@ -152,7 +151,7 @@ If graph inspection did not run, omit numeric fields or mark them unknown; never
 - Sessions: <active>/<total>, stale: <count>, cleaned: <count>
 - Proposals: <total>, missing disposition: <count>, no verification: <count>
 - Embeddings: <count> unembedded proposals
-- Session protocol: <started/closed/gap noted>
+- Session outcome: <recorded with graph_decide / deferred / gap noted>
 ```
 
 ## Relationship To Retrospectives

@@ -114,7 +114,7 @@ def render_tasks(tasks: list[dict], who: str) -> str:
         lines.append(f"- {n.get('id')} [{status}] {name}")
     if len(tasks) > MAX_TASKS:
         lines.append(f"- … and {len(tasks) - MAX_TASKS} more (graph_query owner={who})")
-    lines.append("Claim one with session_start before working it; record the outcome with graph_decide.")
+    lines.append("Record the outcome with graph_decide; the session receipt stays local.")
     return "\n".join(lines)
 
 
