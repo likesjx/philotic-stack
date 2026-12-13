@@ -262,6 +262,35 @@ impl GraphEngine {
         }
     }
 
+    /// Store a node's embedding without touching anything else.
+    ///
+    /// Embeddings are derived data, so this leaves `properties`, `name` and
+    /// `updated_at` (the revision fence) exactly as they are: a slow backfill
+    /// can never overwrite a concurrent edit or break an `expected_updated_at`
+    /// fence. Returns `false` when the node no longer exists.
+    pub fn set_node_embedding(
+        &self,
+        id: &str,
+        embedding: &[f32],
+        model: &str,
+        text_hash: &str,
+    ) -> Result<bool> {
+        let changed = self.conn.execute(
+            "UPDATE nodes SET embedding = ?2, embedding_model = ?3, embedding_dims = ?4,
+                              embedding_updated = ?5, embedding_hash = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                crate::schema::serialize_embedding(embedding),
+                model,
+                embedding.len() as i64,
+                chrono::Utc::now().to_rfc3339(),
+                text_hash,
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     pub fn upsert_node(&self, node: &Node) -> Result<()> {
         let embedding_blob = node
             .embedding
@@ -1582,6 +1611,48 @@ mod tests {
             .search_snippets("nothing-in-this-body")
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn set_node_embedding_keeps_properties_and_revision() {
+        let engine = GraphEngine::open(":memory:").unwrap();
+        let then = chrono::Utc::now() - chrono::Duration::hours(1);
+        let node = Node {
+            id: "task:a".into(),
+            kind: NodeKind::Task,
+            name: "Task A".into(),
+            properties: serde_json::json!({"status": "open"}),
+            file_path: None,
+            worktree: "develop".into(),
+            created_at: then,
+            updated_at: then,
+            embedding: None,
+            embedding_model: None,
+            embedding_dims: None,
+            embedding_updated: None,
+            embedding_hash: None,
+        };
+        engine.upsert_node(&node).unwrap();
+
+        // A concurrent edit lands after a backfill read its snapshot.
+        let mut edited = node.clone();
+        edited.properties = serde_json::json!({"status": "done"});
+        engine.upsert_node(&edited).unwrap();
+
+        assert!(engine
+            .set_node_embedding("task:a", &[0.5, 0.5], "m@onnx", "h1")
+            .unwrap());
+        let got = engine.get_node("task:a").unwrap().unwrap();
+        assert_eq!(got.properties["status"], "done");
+        assert_eq!(got.updated_at.timestamp(), then.timestamp());
+        assert_eq!(got.embedding.as_deref(), Some(&[0.5f32, 0.5][..]));
+        assert_eq!(got.embedding_model.as_deref(), Some("m@onnx"));
+        assert_eq!(got.embedding_dims, Some(2));
+        assert_eq!(got.embedding_hash.as_deref(), Some("h1"));
+
+        assert!(!engine
+            .set_node_embedding("task:missing", &[0.1], "m", "h")
+            .unwrap());
     }
 
     #[test]

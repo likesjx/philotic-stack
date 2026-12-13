@@ -45,6 +45,11 @@ if [[ -n "$EXISTING" ]]; then
     sleep 2
 fi
 
+# Embeddings sidecar for semantic search. The hotel's model-controller-onnx
+# guest listens on blob_port + 4 (127.0.0.1:13109 on mbp-jane as of Dec 2026),
+# not the legacy standalone 11435. Export PHILOTIC_GRAPH_EMBED_URL to override.
+EMBED_URL="${PHILOTIC_GRAPH_EMBED_URL:-http://127.0.0.1:13109}"
+
 cat >"$PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -60,6 +65,10 @@ cat >"$PLIST" <<PLIST_EOF
         <string>--worktree</string><string>${REPO}</string>
     </array>
     <key>WorkingDirectory</key><string>${REPO}</string>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>PHILOTIC_GRAPH_EMBED_URL</key><string>${EMBED_URL}</string>
+    </dict>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>30</integer>
