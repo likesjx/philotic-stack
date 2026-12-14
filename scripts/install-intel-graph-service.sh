@@ -49,6 +49,9 @@ fi
 # guest listens on blob_port + 4 (127.0.0.1:13109 on mbp-jane as of Dec 2026),
 # not the legacy standalone 11435. Export PHILOTIC_GRAPH_EMBED_URL to override.
 EMBED_URL="${PHILOTIC_GRAPH_EMBED_URL:-http://127.0.0.1:13109}"
+# Set PHILOTIC_GRAPH_SKIP_STARTUP_SCAN=1 while scans are held, so a restart
+# serves the existing graph instead of rescanning the checkout.
+SKIP_SCAN="${PHILOTIC_GRAPH_SKIP_STARTUP_SCAN:-0}"
 
 cat >"$PLIST" <<PLIST_EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -68,6 +71,7 @@ cat >"$PLIST" <<PLIST_EOF
     <key>EnvironmentVariables</key>
     <dict>
         <key>PHILOTIC_GRAPH_EMBED_URL</key><string>${EMBED_URL}</string>
+        <key>PHILOTIC_GRAPH_SKIP_STARTUP_SCAN</key><string>${SKIP_SCAN}</string>
     </dict>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>

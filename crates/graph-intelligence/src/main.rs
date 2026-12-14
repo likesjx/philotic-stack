@@ -36,6 +36,11 @@ struct Args {
     /// Allow a non-loopback bind without an auth token (env: PHILOTIC_GRAPH_INSECURE)
     #[arg(long, env = "PHILOTIC_GRAPH_INSECURE")]
     insecure_bind: bool,
+
+    /// Serve the existing database without the startup scan
+    /// (env: PHILOTIC_GRAPH_SKIP_STARTUP_SCAN)
+    #[arg(long, env = "PHILOTIC_GRAPH_SKIP_STARTUP_SCAN")]
+    skip_startup_scan: bool,
 }
 
 #[tokio::main]
@@ -56,6 +61,7 @@ async fn main() -> anyhow::Result<()> {
         repo_root: args.worktree.to_string_lossy().to_string(),
         auth_token: args.token.filter(|t| !t.is_empty()),
         allow_insecure_bind: args.insecure_bind,
+        skip_startup_scan: args.skip_startup_scan,
     };
 
     serve(config).await
