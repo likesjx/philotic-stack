@@ -82,6 +82,9 @@ impl PhiloticGraphConfig {
             allow_insecure_bind: std::env::var("PHILOTIC_GRAPH_INSECURE")
                 .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
                 .unwrap_or(false),
+            skip_startup_scan: std::env::var("PHILOTIC_GRAPH_SKIP_STARTUP_SCAN")
+                .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+                .unwrap_or(false),
         }
     }
 }

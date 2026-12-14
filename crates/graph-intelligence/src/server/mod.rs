@@ -37,6 +37,9 @@ pub struct ServerConfig {
     pub auth_token: Option<String>,
     /// Allow a non-loopback bind without an auth token (explicit opt-in)
     pub allow_insecure_bind: bool,
+    /// Serve the existing database without the startup scan, so a restart
+    /// writes nothing to the graph (env: PHILOTIC_GRAPH_SKIP_STARTUP_SCAN).
+    pub skip_startup_scan: bool,
 }
 
 impl Default for ServerConfig {
@@ -55,6 +58,7 @@ impl Default for ServerConfig {
             repo_root: ".".to_string(),
             auth_token: None,
             allow_insecure_bind: false,
+            skip_startup_scan: false,
         }
     }
 }
@@ -152,13 +156,20 @@ pub async fn serve(config: ServerConfig) -> Result<()> {
     // Initialize the graph engine
     let mut engine = GraphEngine::open(&config.db_path)?;
 
-    // Run initial scan
-    let root = Path::new(&config.repo_root);
-    let result = full_scan(root, &config.scan_config, &mut engine)?;
-    eprintln!(
-        "Initial scan complete: {} crates, {} modules, {} types, {} functions in {}ms",
-        result.crates, result.modules, result.types, result.functions, result.duration_ms
-    );
+    // Run initial scan unless the operator has scans held: then a restart
+    // only serves what is already in the database.
+    if config.skip_startup_scan {
+        eprintln!(
+            "Startup scan skipped (PHILOTIC_GRAPH_SKIP_STARTUP_SCAN); serving existing graph"
+        );
+    } else {
+        let root = Path::new(&config.repo_root);
+        let result = full_scan(root, &config.scan_config, &mut engine)?;
+        eprintln!(
+            "Initial scan complete: {} crates, {} modules, {} types, {} functions in {}ms",
+            result.crates, result.modules, result.types, result.functions, result.duration_ms
+        );
+    }
 
     // Create broadcast channel for WebSocket events
     let (change_tx, _) = broadcast::channel::<ws::ChangeEvent>(256);
