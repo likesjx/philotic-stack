@@ -64,6 +64,17 @@ impl Fixture {
                 last_active_at: None,
             })
             .unwrap();
+        graph
+            .upsert_guest(&GuestRecord {
+                hotel_name: "fixture".into(),
+                guest_id: "memory-fixture".into(),
+                role: "memory-recall-runner".into(),
+                config_json: "{}".into(),
+                is_active: true,
+                active_pid: None,
+                last_active_at: None,
+            })
+            .unwrap();
         let now = unix_ts();
         graph.set_config_value("__mcp_endpoint__:fixture", &serde_json::json!({
             "endpoint_id":"fixture","owner_agent_id":"fixture-owner","port":19000,"updated_at":now,
@@ -695,6 +706,23 @@ async fn native_runner_enrollment_is_per_role_prefix() {
     assert!(
         !advertise(&mut stranger, ig_advertisement()).await,
         "unenrolled role cannot publish"
+    );
+    let mut memory = fixture
+        .connect(
+            "memory-fixture",
+            "memory-recall-runner",
+            vec!["muninn.recall".into()],
+        )
+        .await;
+    assert!(
+        !advertise(&mut memory, ig_advertisement()).await,
+        "memory runner cannot publish ig tools"
+    );
+    let mut recall = ig_advertisement();
+    recall.tools[0].name = "muninn.recall".into();
+    assert!(
+        advertise(&mut memory, recall).await,
+        "memory runner publishes muninn tools"
     );
 }
 

@@ -2976,6 +2976,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "memory-recall-runner"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "blake3",
+ "datasource",
+ "libc",
+ "philotic-client",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zeroize",
+]
+
+[[package]]
 name = "mesh-relay"
 version = "0.1.0"
 dependencies = [

@@ -600,10 +600,13 @@ pub(crate) async fn dispatch_rpc(
         }
         return (StatusCode::UNAUTHORIZED, headers, axum::Json(resp)).into_response();
     }
-    // An ig.task.read record denial is an answer, not a sign-in problem: it
-    // never challenges, or a client would loop back through sign-in.
+    // An ig.task.read record denial or a muninn.recall refusal is an answer,
+    // not a sign-in problem: it never challenges, or a client would loop back
+    // through sign-in.
     if resp.error.as_ref().is_some_and(|e| {
-        e.code == error_code::PERMISSION_DENIED && e.message != crate::ig_task_read::NOT_READABLE
+        e.code == error_code::PERMISSION_DENIED
+            && e.message != crate::ig_task_read::NOT_READABLE
+            && e.message != crate::muninn_recall::NOT_PERMITTED
     }) {
         if let Some(c) = native_oauth(state) {
             let mut headers = HeaderMap::new();
@@ -992,6 +995,21 @@ async fn await_dispatch_outcome(
     }
 }
 
+/// Tools whose answers are rebuilt to a fixed shape, with the one descriptor
+/// version each projection knows. Every other tool takes the generic path.
+type Projection = fn(Value, DispatchOutcome) -> JsonRpcResponse;
+fn fixed_projection(tool_name: &str) -> Option<(u32, Projection)> {
+    match tool_name {
+        crate::ig_task_read::TOOL => {
+            Some((crate::ig_task_read::VERSION, crate::ig_task_read::project))
+        }
+        crate::muninn_recall::TOOL => {
+            Some((crate::muninn_recall::VERSION, crate::muninn_recall::project))
+        }
+        _ => None,
+    }
+}
+
 /// Wait for a dispatched call's terminal outcome. Transport failures and
 /// timeouts come back as the JSON-RPC error to send; the caller maps a real
 /// outcome onto its own result shape.
@@ -1215,9 +1233,11 @@ async fn handle_tools_call(
         // Pre-approval rules are the only approval bypass. Loopback callers get
         // no special treatment: the provisioning turn is the authorization event,
         // and local processes are not implicitly the operator.
-        // ig.task.read is served only at the version the projection knows.
-        let projected_ig_task_read = tool_name == crate::ig_task_read::TOOL;
-        if projected_ig_task_read && runner_tool_version != Some(crate::ig_task_read::VERSION) {
+        // A projected tool is served only at the version its projection knows.
+        let projection = fixed_projection(tool_name);
+        if let Some((version, _)) = projection
+            && runner_tool_version != Some(version)
+        {
             return JsonRpcResponse::err(id, error_code::TOOL_NOT_FOUND, "runner tool unavailable");
         }
 
@@ -1462,7 +1482,7 @@ async fn handle_tools_call(
             return JsonRpcResponse::err(id, error_code::DISPATCH_ERROR, "IPC send failed");
         }
 
-        if projected_ig_task_read {
+        if let Some((_, project)) = projection {
             // Contract-exact projection; never the generic passthrough.
             return match receive_outcome(
                 state,
@@ -1475,7 +1495,7 @@ async fn handle_tools_call(
             )
             .await
             {
-                Ok(outcome) => crate::ig_task_read::project(id, outcome),
+                Ok(outcome) => project(id, outcome),
                 Err(response) => response,
             };
         }
