@@ -38,7 +38,8 @@ pub struct ServerConfig {
     /// Allow a non-loopback bind without an auth token (explicit opt-in)
     pub allow_insecure_bind: bool,
     /// Serve the existing database without the startup scan, so a restart
-    /// writes nothing to the graph (env: PHILOTIC_GRAPH_SKIP_STARTUP_SCAN).
+    /// adds no scan results to the graph. Opening the database still runs its
+    /// PRAGMAs and schema setup (env: PHILOTIC_GRAPH_SKIP_STARTUP_SCAN).
     pub skip_startup_scan: bool,
 }
 
