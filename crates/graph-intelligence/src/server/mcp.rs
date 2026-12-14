@@ -1940,7 +1940,7 @@ async fn tool_graph_semantic_search(
         n.embedding.as_ref().map(|e| e.len()) == Some(query_dims)
             && n.embedding_model
                 .as_deref()
-                .map_or(true, |m| m == query_embed.model_gen)
+                .is_none_or(|m| m == query_embed.model_gen)
     });
     let stale_count = stale.len();
 
