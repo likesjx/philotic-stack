@@ -39,7 +39,12 @@ struct Args {
 
     /// Serve the existing database without the startup scan
     /// (env: PHILOTIC_GRAPH_SKIP_STARTUP_SCAN)
-    #[arg(long, env = "PHILOTIC_GRAPH_SKIP_STARTUP_SCAN")]
+    /// Accepts 1/0, true/false, yes/no, on/off from the environment.
+    #[arg(
+        long,
+        env = "PHILOTIC_GRAPH_SKIP_STARTUP_SCAN",
+        value_parser = clap::builder::BoolishValueParser::new()
+    )]
     skip_startup_scan: bool,
 }
 
@@ -65,4 +70,35 @@ async fn main() -> anyhow::Result<()> {
     };
 
     serve(config).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Args;
+    use clap::Parser;
+
+    // One test owns PHILOTIC_GRAPH_SKIP_STARTUP_SCAN so parallel tests never race on it.
+    #[test]
+    fn skip_startup_scan_env_accepts_boolish_values() {
+        const VAR: &str = "PHILOTIC_GRAPH_SKIP_STARTUP_SCAN";
+        let cases = [
+            ("1", true),
+            ("true", true),
+            ("yes", true),
+            ("0", false),
+            ("false", false),
+            ("no", false),
+        ];
+        for (value, expected) in cases {
+            std::env::set_var(VAR, value);
+            let args = Args::try_parse_from(["graph-intelligence"])
+                .unwrap_or_else(|e| panic!("{VAR}={value} rejected: {e}"));
+            assert_eq!(args.skip_startup_scan, expected, "{VAR}={value}");
+        }
+        std::env::remove_var(VAR);
+        let args = Args::try_parse_from(["graph-intelligence"]).unwrap();
+        assert!(!args.skip_startup_scan);
+        let args = Args::try_parse_from(["graph-intelligence", "--skip-startup-scan"]).unwrap();
+        assert!(args.skip_startup_scan);
+    }
 }
