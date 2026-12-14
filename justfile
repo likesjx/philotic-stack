@@ -81,6 +81,10 @@ harness-skills-sync:
 intel-graph-freshness-schedule:
     ./scripts/install-intel-graph-freshness-schedule.sh
 
+# Install the launchd schedule that embeds new or changed graph nodes every hour (never scans).
+intel-graph-embed-schedule:
+    ./scripts/install-intel-graph-embed-schedule.sh
+
 # Claude Code graph-task runner (docs/architecture/CLAUDE_CODE_GRAPH_RUNNER_PROPOSAL.md).
 # Dry run: which claude-local tasks are eligible, and why the rest are skipped.
 claude-runner-list:
