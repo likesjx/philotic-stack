@@ -340,7 +340,7 @@ fn tool_definitions() -> serde_json::Value {
                         "query": { "type": "string", "description": "Query text to search for" },
                         "kind": { "type": "string", "description": "Optional node kind filter" },
                         "limit": { "type": "integer", "description": "Max results (default 10)" },
-                        "threshold": { "type": "number", "description": "Minimum similarity score (default 0.7)" }
+                        "threshold": { "type": "number", "description": "Minimum cosine similarity (default 0.3; mpnet-style models score related text around 0.3-0.6)" }
                     },
                     "required": ["query"]
                 }
@@ -1783,7 +1783,7 @@ async fn tool_graph_embed(
 
     // Get the node from the graph
     let engine = state.engine.lock().await;
-    let mut node = engine
+    let node = engine
         .get_node(node_id)
         .map_err(|e| mcp_err(&e.to_string()))?
         .ok_or_else(|| mcp_err(&format!("Node not found: {}", node_id)))?;
@@ -1792,15 +1792,7 @@ async fn tool_graph_embed(
     let text_to_embed = if let Some(text) = custom_text {
         text.to_string()
     } else {
-        // Default: combine node name and key properties
-        let mut parts = vec![node.name.clone()];
-        if let Some(desc) = node.properties.get("description").and_then(|v| v.as_str()) {
-            parts.push(desc.to_string());
-        }
-        if let Some(doc) = node.properties.get("doc").and_then(|v| v.as_str()) {
-            parts.push(doc.to_string());
-        }
-        parts.join(" ")
+        crate::embeddings::node_embedding_text(&node)
     };
 
     // Generate hash of source text for change detection
@@ -1830,18 +1822,20 @@ async fn tool_graph_embed(
         .await
         .map_err(|e| mcp_err(&format!("Embedding generation failed: {}", e)))?;
 
-    // Update node with embedding
+    // Store only the embedding columns: no property rewrite, no revision bump.
     let engine = state.engine.lock().await;
-    node.embedding = Some(embed_resp.embedding.clone());
-    node.embedding_model = Some(embed_resp.model_gen.clone());
-    node.embedding_dims = Some(embed_resp.embedding.len() as i32);
-    node.embedding_updated = Some(chrono::Utc::now());
-    node.embedding_hash = Some(text_hash.clone());
-    node.updated_at = chrono::Utc::now();
-
-    engine
-        .upsert_node(&node)
+    let previous_hash = node.embedding_hash.clone();
+    let stored = engine
+        .set_node_embedding(
+            node_id,
+            &embed_resp.embedding,
+            &embed_resp.model_gen,
+            &text_hash,
+        )
         .map_err(|e| mcp_err(&e.to_string()))?;
+    if !stored {
+        return Err(mcp_err(&format!("Node not found: {}", node_id)));
+    }
 
     // Record mutation
     let mutation = crate::schema::Mutation {
@@ -1851,7 +1845,7 @@ async fn tool_graph_embed(
         session: None,
         action: "embed".to_string(),
         target_node: Some(node_id.to_string()),
-        from_value: node.embedding_hash.clone(),
+        from_value: previous_hash,
         to_value: Some(text_hash),
         reason: Some(format!(
             "Generated embedding using {}",
@@ -1885,6 +1879,11 @@ async fn tool_graph_embed(
     }))
 }
 
+/// Default cosine floor for `graph_semantic_search`. The hotel's canonical
+/// model (all-mpnet-base-v2) scores related text around 0.3-0.6, so the old
+/// 0.7 floor returned nothing for most real queries.
+const DEFAULT_SEMANTIC_THRESHOLD: f64 = 0.3;
+
 /// Search nodes by semantic similarity.
 async fn tool_graph_semantic_search(
     state: &AppState,
@@ -1899,7 +1898,7 @@ async fn tool_graph_semantic_search(
     let threshold = args
         .get("threshold")
         .and_then(|v| v.as_f64())
-        .unwrap_or(0.7) as f32;
+        .unwrap_or(DEFAULT_SEMANTIC_THRESHOLD) as f32;
 
     // Generate embedding for query
     let client = crate::embeddings::EmbeddingsClient::new();
@@ -1932,6 +1931,19 @@ async fn tool_graph_semantic_search(
             .collect()
     };
 
+    // Only vectors from the same embedding space are comparable: a node
+    // embedded by an older model (or with different dims) would silently
+    // score 0.0 and vanish. Count them so an empty result explains itself.
+    let embedded_total = candidates.len();
+    let query_dims = query_embed.embedding.len();
+    let (candidates, stale): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|n| {
+        n.embedding.as_ref().map(|e| e.len()) == Some(query_dims)
+            && n.embedding_model
+                .as_deref()
+                .is_none_or(|m| m == query_embed.model_gen)
+    });
+    let stale_count = stale.len();
+
     // Calculate similarity scores
     let mut scored: Vec<_> = candidates
         .into_iter()
@@ -1961,13 +1973,28 @@ async fn tool_graph_semantic_search(
         })
         .collect();
 
+    let mut text = format!("Found {} results for '{}'", results.len(), query);
+    if stale_count > 0 {
+        text.push_str(&format!(
+            " ({} embedded nodes skipped: different model or dims than {}; re-run graph_embed_batch with force)",
+            stale_count, query_embed.model_gen
+        ));
+    }
+    if embedded_total == 0 {
+        text.push_str(" (no nodes have embeddings yet; run graph_embed_batch per kind)");
+    }
+
     Ok(serde_json::json!({
         "content": [{
             "type": "text",
-            "text": format!("Found {} results for '{}'", results.len(), query)
+            "text": text
         }],
         "query": query,
         "results": results,
+        "query_model": query_embed.model_gen,
+        "threshold": threshold,
+        "embedded_nodes": embedded_total,
+        "skipped_model_mismatch": stale_count,
     }))
 }
 
@@ -2014,26 +2041,21 @@ async fn tool_graph_embed_batch(
         .map_err(|e| mcp_err(&format!("Sidecar health check failed: {}", e)))?;
 
     if !healthy {
-        return Err(mcp_err("ONNX sidecar not healthy. Start with: cargo run -p model-router --bin model-controller-onnx -- --sidecar-only"));
+        return Err(mcp_err(&format!("ONNX sidecar not healthy at {}. Point PHILOTIC_GRAPH_EMBED_URL (or PHILOTIC_ONNX_SIDECAR_ADDR) at the running sidecar, or start one with: cargo run -p model-router --bin model-controller-onnx -- --sidecar-only", client.base_url())));
     }
 
     let mut processed = 0;
     let mut embedded = 0;
     let mut skipped = 0;
     let mut errors = Vec::new();
+    let mut model_gen: Option<String> = None;
+    let mut consecutive_failures = 0usize;
 
     for node in nodes {
         processed += 1;
 
         // Build text to embed
-        let mut parts = vec![node.name.clone()];
-        if let Some(desc) = node.properties.get("description").and_then(|v| v.as_str()) {
-            parts.push(desc.to_string());
-        }
-        if let Some(doc) = node.properties.get("doc").and_then(|v| v.as_str()) {
-            parts.push(doc.to_string());
-        }
-        let text_to_embed = parts.join(" ");
+        let text_to_embed = crate::embeddings::node_embedding_text(&node);
 
         // Generate hash
         let text_hash = format!("{:x}", Sha256::digest(text_to_embed.as_bytes()));
@@ -2053,43 +2075,69 @@ async fn tool_graph_embed_batch(
             Ok(embed_resp) => {
                 let engine = state.engine.lock().await;
 
-                // Update node
-                let mut updated_node = node.clone();
-                updated_node.embedding = Some(embed_resp.embedding.clone());
-                updated_node.embedding_model = Some(embed_resp.model_gen.clone());
-                updated_node.embedding_dims = Some(embed_resp.embedding.len() as i32);
-                updated_node.embedding_updated = Some(chrono::Utc::now());
-                updated_node.embedding_hash = Some(text_hash);
-                updated_node.updated_at = chrono::Utc::now();
-
-                if let Err(e) = engine.upsert_node(&updated_node) {
-                    errors.push(format!("Failed to update {}: {}", node.id, e));
-                    continue;
+                // Embedding-only write: the node snapshot read above may be
+                // minutes old by now, so never write its properties back.
+                match engine.set_node_embedding(
+                    &node.id,
+                    &embed_resp.embedding,
+                    &embed_resp.model_gen,
+                    &text_hash,
+                ) {
+                    Ok(true) => embedded += 1,
+                    Ok(false) => {
+                        // Deleted since the snapshot; nothing to embed.
+                        skipped += 1;
+                    }
+                    Err(e) => errors.push(format!("Failed to update {}: {}", node.id, e)),
                 }
-
-                embedded += 1;
-
-                // Record mutation (best effort)
-                let mutation = crate::schema::Mutation {
-                    id: format!("mut:{}", uuid::Uuid::new_v4()),
-                    timestamp: chrono::Utc::now(),
-                    agent: Some("agent".to_string()),
-                    session: None,
-                    action: "embed".to_string(),
-                    target_node: Some(node.id.clone()),
-                    from_value: node.embedding_hash.clone(),
-                    to_value: updated_node.embedding_hash.clone(),
-                    reason: Some(format!("Batch embed using {}", embed_resp.model_gen)),
-                    details: serde_json::json!({"dims": embed_resp.embedding.len(), "model_gen": embed_resp.model_gen}),
-                };
-                let _ = engine.record_mutation(&mutation);
+                if model_gen.is_none() {
+                    model_gen = Some(embed_resp.model_gen.clone());
+                }
 
                 drop(engine);
             }
             Err(e) => {
                 errors.push(format!("Failed to embed {}: {}", node.id, e));
+                consecutive_failures += 1;
+                if consecutive_failures >= 10 {
+                    errors.push("Stopped after 10 consecutive sidecar failures".to_string());
+                    break;
+                }
+                continue;
             }
         }
+        consecutive_failures = 0;
+    }
+
+    // One ledger entry per batch, not one per node: a full backfill would
+    // otherwise add thousands of mutation rows to the work ledger.
+    if embedded > 0 {
+        let engine = state.engine.lock().await;
+        let mutation = crate::schema::Mutation {
+            id: format!("mut:{}", uuid::Uuid::new_v4()),
+            timestamp: chrono::Utc::now(),
+            agent: Some("agent".to_string()),
+            session: None,
+            action: "embed_batch".to_string(),
+            target_node: None,
+            from_value: None,
+            to_value: None,
+            reason: Some(format!(
+                "Batch embedded {} {} nodes using {}",
+                embedded,
+                kind_str,
+                model_gen.as_deref().unwrap_or("unknown")
+            )),
+            details: serde_json::json!({
+                "kind": kind_str,
+                "processed": processed,
+                "embedded": embedded,
+                "skipped": skipped,
+                "errors": errors.len(),
+                "model_gen": model_gen,
+            }),
+        };
+        let _ = engine.record_mutation(&mutation);
     }
 
     // Broadcast completion
