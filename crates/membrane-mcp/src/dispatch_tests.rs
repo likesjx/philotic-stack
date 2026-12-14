@@ -1257,7 +1257,7 @@ fn ig_tool() -> McpToolSpec {
             target: McpRouteTarget::RunnerTool {
                 runner_id: "ig-fixture".into(),
                 tool_name: "ig.task.read".into(),
-                version: 1,
+                version: 2,
             },
             mappings: vec![],
         },
@@ -1294,10 +1294,14 @@ fn spawn_stub_hotel(
                     let request: IpcRequest = serde_json::from_slice(&payload).unwrap();
                     let reply = match &request {
                         IpcRequest::GetRunnerTool { oauth_token, .. } => {
-                            if oauth_token.as_ref().map(|t| t.expose()) == Some("good") {
+                            let bearer = oauth_token.as_ref().map(|t| t.expose());
+                            // "good-v1" is a runner still advertising the old
+                            // descriptor version.
+                            if matches!(bearer, Some("good") | Some("good-v1")) {
+                                let version = if bearer == Some("good-v1") { 1 } else { 2 };
                                 IpcResponse::success(
                                     "runner_tool",
-                                    Some(json!({"name":"ig.task.read","version":1,
+                                    Some(json!({"name":"ig.task.read","version":version,
                                         "description":"exact task read","read_only":true,
                                         "input_schema":{"type":"object",
                                             "additionalProperties":false,
@@ -1413,8 +1417,29 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
     assert_eq!(
         body["result"]["structuredContent"],
         json!({"id":"task:x","revision":1,"status":"open"}),
-        "exact v1 projection, never passthrough"
+        "exact v2 projection, never passthrough"
     );
+}
+
+#[tokio::test]
+async fn ig_task_read_is_served_only_at_the_projected_version() {
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let (socket, _) = spawn_stub_hotel(dir.path());
+    let mut h = ig_harness(socket);
+    h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
+    h.spawn_stub(|_| panic!("an old descriptor version must never be dispatched"));
+    let (status, body) = call(
+        &h.state,
+        rpc(
+            "tools/call",
+            json!({"name":"ig.task.read","arguments":{"task_ref":"task:x"}}),
+        ),
+        Some("Bearer good-v1"),
+        false,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["error"]["code"], error_code::TOOL_NOT_FOUND, "{body}");
 }
 
 #[tokio::test]

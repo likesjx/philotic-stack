@@ -1,7 +1,7 @@
-//! `ig.task.read` v1 projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
+//! `ig.task.read` v2 projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
 //!
 //! The runner's answer never reaches the client as is. It is projected to the
-//! exact v1 shape, or to one of three fixed answers:
+//! exact v2 shape, or to one of three fixed answers:
 //!
 //! - `{id, revision, status}` → a result whose `structuredContent` and single
 //!   text item are that object and nothing else;
@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 use tracing::info;
 
 pub(crate) const TOOL: &str = "ig.task.read";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 pub(crate) const NOT_READABLE: &str = "task not readable";
 const READ_FAILED: &str = "task read failed";
 const SHAPE: [&str; 3] = ["id", "revision", "status"];
@@ -40,7 +40,7 @@ fn positive(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64).filter(|n| *n >= 1)
 }
 
-/// Project one terminal runner outcome for `ig.task.read` v1.
+/// Project one terminal runner outcome for `ig.task.read` v2.
 pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
     let failed = |id: Value, why: &str| {
         info!(event = "ig_task_read_projection", outcome = why);

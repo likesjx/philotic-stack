@@ -69,7 +69,7 @@ fn provider(f: &Fixture) -> TaskReadProvider {
 fn descriptor_is_a_valid_read_only_advertisement() {
     let descriptor = task_read_descriptor();
     assert!(descriptor.read_only);
-    assert_eq!((descriptor.name.as_str(), descriptor.version), (TOOL, 1));
+    assert_eq!((descriptor.name.as_str(), descriptor.version), (TOOL, 2));
     philotic_client::RunnerToolAdvertisement {
         protocol_version: 1,
         revision: 1,

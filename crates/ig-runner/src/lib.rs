@@ -1,4 +1,4 @@
-//! IntelliGraph runner guest: `ig.task.read` v1.
+//! IntelliGraph runner guest: `ig.task.read` v2.
 //!
 //! Serves exactly one read-only tool against an IntelliGraph SQLite store and
 //! answers with the contract shape `{id, revision, status}`
@@ -34,7 +34,10 @@ use tracing::{info, warn};
 /// Exposed, runner and action name of the one tool this runner serves.
 pub const TOOL: &str = "ig.task.read";
 /// Descriptor version. The Membrane projection is keyed on name and version.
-pub const VERSION: u32 = 1;
+/// v2: `expected_revision` became optional and `revision` became a change
+/// count. A v1 advertisement promised a required revision, so the change is
+/// a new version rather than a silent edit of v1.
+pub const VERSION: u32 = 2;
 /// The OAuth scope the issuer grants for this resource.
 pub const REQUIRED_SCOPE: &str = "ig:task.read";
 /// One answer for no-grant and no-such-task (contract section 5).
@@ -174,7 +177,10 @@ impl GraphStore {
         )
         .context("open graph store read-only")?;
         conn.pragma_update(None, "query_only", "ON")?;
-        let row: Option<String> = conn
+        // One read transaction, so the node and its change count come from the
+        // same snapshot of the store, whatever the caller passed.
+        let tx = conn.unchecked_transaction()?;
+        let row: Option<String> = tx
             .query_row(
                 "SELECT properties FROM nodes WHERE id = ?1 AND kind = 'task'",
                 [id],
@@ -184,11 +190,12 @@ impl GraphStore {
         let Some(properties) = row else {
             return Ok(None);
         };
-        let mutations: u64 = conn.query_row(
+        let mutations: u64 = tx.query_row(
             "SELECT COUNT(*) FROM mutations WHERE target_node = ?1",
             [id],
             |row| row.get(0),
         )?;
+        tx.finish()?;
         let status = serde_json::from_str::<Value>(&properties)
             .ok()
             .and_then(|p| p.get("status").and_then(Value::as_str).map(str::to_owned))

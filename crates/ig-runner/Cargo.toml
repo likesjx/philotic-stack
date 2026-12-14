@@ -2,7 +2,7 @@
 name = "ig-runner"
 version = "0.1.0"
 edition = "2024"
-description = "IntelliGraph runner guest: serves ig.task.read v1 {id, revision, status} from a read-only graph store"
+description = "IntelliGraph runner guest: serves ig.task.read v2 {id, revision, status} from a read-only graph store"
 
 [lib]
 path = "src/lib.rs"
