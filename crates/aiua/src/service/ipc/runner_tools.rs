@@ -11,6 +11,8 @@ use philotic_client::{RunnerToolAdvertisement, RunnerToolDescriptor};
 pub(super) const NATIVE_RUNNER_ROLES: &[(&str, &str)] = &[
     ("life-graph-runner", "life."),
     ("intel-graph-runner", "ig."),
+    // Read-only Muninn recall behind the Memory resource.
+    ("memory-recall-runner", "muninn."),
 ];
 
 pub(super) fn native_runner_prefix(role: &str) -> Option<&'static str> {

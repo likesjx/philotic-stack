@@ -2,6 +2,7 @@ mod auth;
 #[cfg(test)]
 mod dispatch_tests;
 mod ig_task_read;
+mod muninn_recall;
 mod native_release;
 mod protocol;
 mod routing;
