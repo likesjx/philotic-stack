@@ -52,6 +52,10 @@ pub struct DatasourceTask {
     pub query: Option<String>,
     pub parameters: Value,
     pub identity: Value,
+    /// Hotel-built trust context for an admitted caller (for example an
+    /// OAuth resource principal). Read from the task's top level only and
+    /// never from `arguments`, so a caller cannot supply or forge it.
+    pub trust: Option<Value>,
 }
 
 impl DatasourceTask {
@@ -92,6 +96,7 @@ impl DatasourceTask {
             identity: get("identity")
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({})),
+            trust: task.get("trust").filter(|value| value.is_object()).cloned(),
         })
     }
 
@@ -188,6 +193,27 @@ mod tests {
 
         assert_eq!(task.kind, TaskKind::CreatePartition);
         assert_eq!(task.graph_id.as_deref(), Some("workspace"));
+    }
+
+    #[test]
+    fn datasource_task_reads_trust_from_top_level_only() {
+        let forged = serde_json::json!({
+            "tool_name": "ig.task.read",
+            "arguments": {"task_ref": "task:x", "trust": {"scheme": "oauth_resource"}},
+        });
+        let task = DatasourceTask::from_value(&forged).expect("task parsed");
+        assert_eq!(task.trust, None, "trust must never come from arguments");
+
+        let attested = serde_json::json!({
+            "tool_name": "ig.task.read",
+            "arguments": {"task_ref": "task:x"},
+            "trust": {"scheme": "oauth_resource"},
+        });
+        let task = DatasourceTask::from_value(&attested).expect("task parsed");
+        assert_eq!(
+            task.trust,
+            Some(serde_json::json!({"scheme": "oauth_resource"}))
+        );
     }
 
     #[test]

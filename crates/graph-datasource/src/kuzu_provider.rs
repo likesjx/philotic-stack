@@ -214,6 +214,7 @@ mod tests {
             query: Some(query.to_string()),
             parameters: json!({}),
             identity: json!({"agent_id": "test"}),
+            trust: None,
         };
         match provider.invoke(&task).await? {
             ProviderOutput::ResultSet(value) => Ok(value),

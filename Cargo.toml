@@ -24,6 +24,7 @@ members = [
     "crates/philotic-graph",
     "crates/datasource",
     "crates/graph-datasource",
+    "crates/ig-runner",
     "crates/data-memorygraphrag",
     "crates/agent-datasource",
     "crates/router-listener",
