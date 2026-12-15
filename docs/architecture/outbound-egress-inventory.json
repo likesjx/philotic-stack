@@ -260,6 +260,13 @@
       "disposition": "named-exception",
       "authority": "Telegram membrane poll lease and protocol",
       "note": "Dedicated Telegram polling, delivery, and media client."
+    },
+    {
+      "path": "crates/memory-recall-runner/src/lib.rs",
+      "traffic_classes": ["local-resource"],
+      "disposition": "named-exception",
+      "authority": "Memory recall runner configuration bound by the hotel to the Memory resource",
+      "note": "Read-only Muninn recall client. The base URL must be loopback http (valid_base_url accepts only 127.0.0.1 or [::1]), redirects are disabled, and each call has a 3 s timeout; it has no caller-controlled upstream."
     }
   ],
   "migrated_callers": [

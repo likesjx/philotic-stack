@@ -73,6 +73,13 @@ bins = ["egress-http-runner"]
 required = ["egress-http-runner"]
 
 [[package]]
+name = "memory-recall-runner"
+linux = true
+darwin = false
+bins = ["memory-recall-runner"]
+required = ["memory-recall-runner"]
+
+[[package]]
 name = "model-router"
 linux = true
 darwin = true
