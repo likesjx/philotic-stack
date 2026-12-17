@@ -2,7 +2,9 @@
 //! is the authority. A hotel restart cannot resurrect a disconnected runner.
 use super::*;
 use ansible_mesh_core::mcp_endpoint::{McpEndpointConfig, McpInboundTransform};
-use ansible_mesh_core::mcp_route::{McpAuthScheme, McpOAuthPrincipal, McpRouteTarget};
+use ansible_mesh_core::mcp_route::{
+    MCP_AGENT_ARGUMENT, McpAuthScheme, McpOAuthPrincipal, McpRouteTarget,
+};
 use philotic_client::{RunnerToolAdvertisement, RunnerToolDescriptor};
 
 /// Enrolled native runner roles and the only tool prefix each may publish.
@@ -411,9 +413,24 @@ impl IpcServer {
                     .find(|tool| tool.name == *tool_name && tool.version == *version)
             })
             .ok_or_else(|| anyhow::anyhow!("runner descriptor missing or stale"))?;
+        // An agent-rostered binding shows the caller the runner's contract
+        // plus a required `agent`, naming only its own client's agents.
+        let descriptor = match (config.effective_auth(spec), principal) {
+            (McpAuthScheme::OAuthResource(binding), Some(principal))
+                if binding.requires_agent() =>
+            {
+                let agents = binding
+                    .agents_for(&principal.client_id)
+                    .ok_or_else(|| anyhow::anyhow!("client has no agent roster"))?;
+                descriptor
+                    .with_agent_argument(agents)
+                    .ok_or_else(|| anyhow::anyhow!("runner contract already names an agent"))?
+            }
+            _ => descriptor.clone(),
+        };
         // Return a single descriptor, never the runner's full catalog.
         Ok(ResolvedRunnerTool {
-            descriptor: descriptor.clone(),
+            descriptor,
             runner: runner.clone(),
             runner_role,
             config,
@@ -511,6 +528,28 @@ impl IpcServer {
             descriptor
                 .validate_arguments(&arguments)
                 .map_err(anyhow::Error::msg)?;
+            // The agent is admitted against the roster of the client the
+            // issuer vouched for, then leaves the arguments: the runner reads
+            // it only from the hotel-built trust context.
+            let mut arguments = arguments;
+            let agent = match (config.effective_auth(spec), principal) {
+                (McpAuthScheme::OAuthResource(binding), Some(principal)) => {
+                    let named = if binding.requires_agent() {
+                        arguments
+                            .as_object_mut()
+                            .and_then(|object| object.remove(MCP_AGENT_ARGUMENT))
+                    } else {
+                        None
+                    };
+                    binding
+                        .admit_agent(
+                            &principal.client_id,
+                            named.as_ref().and_then(serde_json::Value::as_str),
+                        )
+                        .map_err(anyhow::Error::msg)?
+                }
+                _ => None,
+            };
             let mut payload = serde_json::json!({"action":"execute_tool", "tool_name":descriptor.name,
                 "arguments":arguments,"identity":{"agent_id":format!("mcp:{}", caller.caller_id)},
                 "session_id":session_id,"turn_id":turn_id,
@@ -518,7 +557,10 @@ impl IpcServer {
             // Bearer payloads are unchanged; only OAuth callers add the
             // hotel-built trust context. The runner never sees the token or
             // the subject in clear.
-            if let Some(trust) = caller.trust {
+            if let Some(mut trust) = caller.trust {
+                if let Some(agent) = agent {
+                    trust["agent"] = agent.into();
+                }
                 payload["trust"] = trust;
             }
             // Keep the registry locked through queue admission. Replacement or
