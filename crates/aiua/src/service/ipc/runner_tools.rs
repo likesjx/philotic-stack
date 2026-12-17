@@ -10,18 +10,29 @@ use philotic_client::{RunnerToolAdvertisement, RunnerToolDescriptor};
 /// Enrolled native runner roles and the only tool prefix each may publish.
 /// Enrollment stays per role: an IG runner cannot publish `life.` tools and a
 /// LifeGraph runner cannot publish `ig.` tools.
-pub(super) const NATIVE_RUNNER_ROLES: &[(&str, &str)] = &[
-    ("life-graph-runner", "life."),
-    ("intel-graph-runner", "ig."),
+/// The third field says whether the role may publish write tools; every
+/// other role publishes read-only tools only.
+pub(super) const NATIVE_RUNNER_ROLES: &[(&str, &str, bool)] = &[
+    ("life-graph-runner", "life.", false),
+    ("intel-graph-runner", "ig.", false),
     // Read-only Muninn recall behind the Memory resource.
-    ("memory-recall-runner", "muninn."),
+    ("memory-recall-runner", "muninn.", false),
+    // The one write surface: saving a memory to one fixed vault. Its tools
+    // are reachable only through an OAuth resource binding.
+    ("memory-remember-runner", "muninn.remember", true),
 ];
 
 pub(super) fn native_runner_prefix(role: &str) -> Option<&'static str> {
     NATIVE_RUNNER_ROLES
         .iter()
-        .find(|(known, _)| *known == role)
-        .map(|(_, prefix)| *prefix)
+        .find(|(known, _, _)| *known == role)
+        .map(|(_, prefix, _)| *prefix)
+}
+
+pub(super) fn native_runner_writes(role: &str) -> bool {
+    NATIVE_RUNNER_ROLES
+        .iter()
+        .any(|(known, _, writes)| *known == role && *writes)
 }
 
 /// Turn a forwarded bearer into a hotel-attested principal. No bearer means a
@@ -217,12 +228,13 @@ impl IpcServer {
                 "runner role is not enrolled"
             );
             let prefix = prefix.unwrap_or_default();
+            let writes = native_runner_writes(&identity.role);
             anyhow::ensure!(
                 advertisement
                     .tools
                     .iter()
                     .all(|tool| tool.name.starts_with(prefix)
-                        && tool.read_only
+                        && (tool.read_only || writes)
                         && identity.supported_tools.contains(&tool.name)),
                 "tool outside runner's enrolled scope"
             );
@@ -413,6 +425,14 @@ impl IpcServer {
                     .find(|tool| tool.name == *tool_name && tool.version == *version)
             })
             .ok_or_else(|| anyhow::anyhow!("runner descriptor missing or stale"))?;
+        // A write tool is served only behind an issuer-vouched OAuth
+        // resource binding, never a static bearer grant.
+        anyhow::ensure!(
+            descriptor.read_only
+                || (native_runner_writes(&runner_role)
+                    && matches!(config.effective_auth(spec), McpAuthScheme::OAuthResource(_))),
+            "write tool requires an OAuth resource binding"
+        );
         // An agent-rostered binding shows the caller the runner's contract
         // plus a required `agent`, naming only its own client's agents.
         let descriptor = match (config.effective_auth(spec), principal) {

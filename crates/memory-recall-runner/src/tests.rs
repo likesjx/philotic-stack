@@ -3,12 +3,12 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-const SUBJECT: &str = "0123456789abcdef0123456789abcdef";
-const OTHER: &str = "fedcba9876543210fedcba9876543210";
+pub(crate) const SUBJECT: &str = "0123456789abcdef0123456789abcdef";
+pub(crate) const OTHER: &str = "fedcba9876543210fedcba9876543210";
 const CLIENT: &str = "claude_muninn_recall_v1";
-const NOW: u64 = 1_000;
+pub(crate) const NOW: u64 = 1_000;
 
-fn clock() -> u64 {
+pub(crate) fn clock() -> u64 {
     NOW
 }
 
@@ -27,11 +27,11 @@ fn call(trust: Option<Value>, arguments: Value) -> DatasourceTask {
 }
 
 /// What the fake Muninn saw: the request line, the auth header and the body.
-type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
+pub(crate) type Seen = Arc<Mutex<Vec<(String, String, Value)>>>;
 
 /// A one-route fake Muninn on loopback answering `/api/activate` with `reply`
 /// and `status`.
-async fn fake_muninn(status: u16, reply: Value) -> (String, Seen) {
+pub(crate) async fn fake_muninn(status: u16, reply: Value) -> (String, Seen) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let seen: Seen = Arc::default();
