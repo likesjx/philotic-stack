@@ -425,12 +425,17 @@ impl IpcServer {
                     .find(|tool| tool.name == *tool_name && tool.version == *version)
             })
             .ok_or_else(|| anyhow::anyhow!("runner descriptor missing or stale"))?;
-        // A write tool is served only behind an issuer-vouched OAuth
-        // resource binding, never a static bearer grant.
+        // A write-capable role's tools, and any write tool, are served only
+        // behind an issuer-vouched OAuth resource binding, never a static
+        // bearer grant. The role decides, not the runner's own read_only claim.
+        let writes = native_runner_writes(&runner_role);
         anyhow::ensure!(
-            descriptor.read_only
-                || (native_runner_writes(&runner_role)
-                    && matches!(config.effective_auth(spec), McpAuthScheme::OAuthResource(_))),
+            descriptor.read_only || writes,
+            "write tool from a read-only role"
+        );
+        anyhow::ensure!(
+            !(writes || !descriptor.read_only)
+                || matches!(config.effective_auth(spec), McpAuthScheme::OAuthResource(_)),
             "write tool requires an OAuth resource binding"
         );
         // An agent-rostered binding shows the caller the runner's contract

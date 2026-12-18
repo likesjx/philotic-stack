@@ -102,6 +102,14 @@ async fn refused_callers_and_bad_arguments_never_reach_muninn() {
         ("expired", Some(with("expires_at", json!(NOW)))),
         ("not on allowlist", Some(with("subject_ref", json!(OTHER)))),
         ("malformed agent", Some(with("agent", json!("Valentine")))),
+        (
+            "no attested agent",
+            Some({
+                let mut t = trust();
+                t.as_object_mut().unwrap().remove("agent");
+                t
+            }),
+        ),
     ] {
         let answer = runner.answer(&call(trust, practice())).await.unwrap();
         assert_eq!(answer, json!({"error": NOT_PERMITTED}), "{case}");

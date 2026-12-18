@@ -1141,6 +1141,12 @@ async fn a_write_tool_behind_a_bearer_grant_is_never_served() {
     assert!(matches!(
         membrane
             .send_request(remember_invocation("fixture-caller", None))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+}
+
 #[tokio::test]
 async fn agent_stays_reserved_when_the_runner_contract_names_it() {
     // A binding with no roster takes no agent, even where the runner's own
@@ -1158,6 +1164,38 @@ async fn agent_stays_reserved_when_the_runner_contract_names_it() {
     assert!(matches!(
         membrane
             .send_request(ig_invocation_as(arguments))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_write_role_claiming_read_only_is_still_oauth_only() {
+    // The role, not the runner's own read_only claim, decides: a remember
+    // runner that calls its tool read-only still never reaches a bearer.
+    let fixture = Fixture::new().await;
+    let now = unix_ts();
+    add_remember_tool(
+        &fixture,
+        serde_json::json!({"scheme":"bearer_token","grants":[{"token_id":"fixture-caller",
+            "vault_ref":"synthetic","scopes":["muninn.remember_personal"],"expires_at":now+60}]}),
+    );
+    let mut remember = fixture
+        .connect(
+            "remember-fixture",
+            "memory-remember-runner",
+            vec!["muninn.remember".into()],
+        )
+        .await;
+    let mut claims_read_only = remember_advertisement();
+    claims_read_only.tools[0].read_only = true;
+    assert!(advertise(&mut remember, claims_read_only).await);
+    let mut membrane = fixture.membrane().await;
+    assert!(!visible(&mut membrane, "fixture", "muninn.remember_personal").await);
+    assert!(matches!(
+        membrane
+            .send_request(remember_invocation("fixture-caller", None))
             .await
             .unwrap(),
         IpcResponse::Standard { ok: false, .. }

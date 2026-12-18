@@ -239,18 +239,23 @@ impl RememberProvider {
         let input = parse_input(&task.parameters)?;
         let concept_ref = reference(&input.concept);
         let now = (self.clock)();
+        // Every write records the agent the Hotel admitted: a binding without
+        // an agent roster cannot write.
         let Some(caller) =
             caller_with_scope(task.trust.as_ref(), now, REQUIRED_SCOPE).filter(|caller| {
-                self.config
-                    .subjects
-                    .contains(&caller.subject_ref.to_ascii_lowercase())
+                caller.agent.is_some()
+                    && self
+                        .config
+                        .subjects
+                        .contains(&caller.subject_ref.to_ascii_lowercase())
             })
         else {
             info!(event = "memory_remember", outcome = "not_permitted", %concept_ref);
             return Ok(json!({"error": NOT_PERMITTED}));
         };
         let subject_ref = reference(&caller.subject_ref);
-        let agent_ref = caller.agent.as_deref().map(reference).unwrap_or_default();
+        let agent = caller.agent.as_deref().unwrap_or_default();
+        let agent_ref = reference(agent);
         if !self.within_budget(now) {
             info!(event = "memory_remember", outcome = "rate_limited", %concept_ref, %subject_ref);
             return Ok(json!({"error": RATE_LIMITED}));
@@ -258,11 +263,8 @@ impl RememberProvider {
         let mut tags: Vec<&str> = input.tags.iter().map(String::as_str).collect();
         tags.push(SOURCE_TAG);
         // Provenance the runner, not the caller, writes.
-        let mut metadata = json!({"source": "memory-mcp", "client_id": caller.client_id,
-            "written_at": now});
-        if let Some(agent) = &caller.agent {
-            metadata["agent"] = agent.as_str().into();
-        }
+        let metadata = json!({"source": "memory-mcp", "client_id": caller.client_id,
+            "agent": agent, "written_at": now});
         let body = WriteRequest {
             vault: &self.config.vault,
             concept: &input.concept,
