@@ -239,6 +239,66 @@ mod tests {
         b.operations = vec!["recall".into()];
         assert!(b.validate(&c, "remember", 100).is_err());
     }
+    /// Pins the proposed Claude connector contract for https://mcp.jaredlikes.com/memory/mcp
+    /// (docs/operations/MEMORY_MCP_ROUTE_RUNBOOK.md): recall-only, exact audience, and
+    /// metadata at the matching protected-resource path. Sibling routes on the same host
+    /// (live /mcp, /lifegraph/mcp and /agent/mcp; retired /native-memory/mcp; the old
+    /// /personal/mcp; and the planned /intelligraph/mcp) must never satisfy this binding.
+    #[test]
+    fn memory_route_binding_rejects_sibling_audiences_and_write() {
+        const MEMORY: &str = "https://mcp.jaredlikes.com/memory/mcp";
+        let (mut b, mut c) = fixture();
+        b.resource = MEMORY.into();
+        b.operations = vec!["recall".into()];
+        c.aud = Some(MEMORY.into());
+        c.scope = Some(RECALL.into());
+        assert!(b.validate(&c, "recall", 101).is_ok());
+        assert!(b.validate(&c, "remember", 101).is_err());
+        c.scope = Some(format!("{RECALL} {REMEMBER}"));
+        assert!(b.validate(&c, "remember", 101).is_err());
+        c.scope = Some(RECALL.into());
+        for aud in [
+            "https://mcp.jaredlikes.com/mcp",
+            "https://mcp.jaredlikes.com/lifegraph/mcp",
+            "https://mcp.jaredlikes.com/agent/mcp",
+            "https://mcp.jaredlikes.com/native-memory/mcp",
+            "https://mcp.jaredlikes.com/personal/mcp",
+            "https://mcp.jaredlikes.com/intelligraph/mcp",
+            "https://mcp.jaredlikes.com/memory/mcp/",
+            "https://mcp.jaredlikes.com/memory",
+            "http://mcp.jaredlikes.com/memory/mcp",
+            "https://www.jaredlikes.com/memory/mcp",
+        ] {
+            c.aud = Some(aud.into());
+            assert!(
+                b.validate(&c, "recall", 101).is_err(),
+                "{aud} must be rejected"
+            );
+        }
+
+        let config = |metadata: &str| ResourceConfig {
+            issuer: "https://www.jaredlikes.com".into(),
+            resource: MEMORY.into(),
+            metadata_url: metadata.into(),
+            authority_socket: "/run/philotic/authority.sock".into(),
+            grant_id: "memory-beta".into(),
+        };
+        assert!(
+            config("https://mcp.jaredlikes.com/.well-known/oauth-protected-resource/memory/mcp")
+                .validate()
+                .is_ok()
+        );
+        for metadata in [
+            "https://mcp.jaredlikes.com/.well-known/oauth-protected-resource",
+            "https://mcp.jaredlikes.com/.well-known/oauth-protected-resource/native-memory/mcp",
+            "https://www.jaredlikes.com/.well-known/oauth-protected-resource/memory/mcp",
+        ] {
+            assert!(
+                config(metadata).validate().is_err(),
+                "{metadata} must be rejected"
+            );
+        }
+    }
     #[test]
     fn malformed_versions_times_and_array_audiences_fail_closed() {
         let (mut b, mut c) = fixture();
