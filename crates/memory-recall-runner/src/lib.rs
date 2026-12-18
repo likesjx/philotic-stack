@@ -16,6 +16,12 @@
 //! `recall_unavailable` answer, so no Muninn or config text reaches a caller.
 //!
 //! Queries, memory content and subjects are never logged in clear.
+//!
+//! Self mode. A runner may instead serve each agent its own vault,
+//! `self_agent-<agent>`, with a Muninn key per agent. The agent comes only
+//! from the trust context, where the Hotel put it after checking the caller's
+//! declared `agent` against the binding's roster for that app (OAuth client).
+//! A self-mode runner refuses every call without an agent it holds a key for.
 
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
@@ -103,6 +109,28 @@ fn parse_input(parameters: &Value) -> Result<(String, u64)> {
 pub struct Caller {
     pub subject_ref: String,
     pub client_id: String,
+    /// The agent the Hotel admitted from the app's roster, if the binding
+    /// names agents.
+    pub agent: Option<String>,
+}
+
+/// Longest agent name, matching the Hotel's roster rule.
+pub const MAX_AGENT: usize = 48;
+/// Prefix of every agent's own vault.
+pub const SELF_VAULT_PREFIX: &str = "self_agent-";
+
+/// Agent names: `[a-z0-9_-]`, starting with a letter, at most 48 characters.
+pub fn valid_agent(agent: &str) -> bool {
+    agent.len() <= MAX_AGENT
+        && agent.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
+        && agent
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// The vault an agent's own memories live in.
+pub fn self_vault(agent: &str) -> String {
+    format!("{SELF_VAULT_PREFIX}{agent}")
 }
 
 /// Accept only a Hotel-built OAuth resource trust context for this tool's
@@ -118,9 +146,16 @@ pub fn caller_from_trust(trust: Option<&Value>, now: u64) -> Option<Caller> {
     let subject_ref = trust.get("subject_ref")?.as_str()?;
     let client_id = trust.get("client_id")?.as_str()?;
     let hex32 = subject_ref.len() == 32 && subject_ref.bytes().all(|b| b.is_ascii_hexdigit());
+    // An agent the Hotel attested must be well formed; a malformed one refuses
+    // the call rather than being dropped.
+    let agent = match trust.get("agent") {
+        None => None,
+        Some(agent) => Some(agent.as_str().filter(|a| valid_agent(a))?.to_owned()),
+    };
     (hex32 && !client_id.is_empty()).then(|| Caller {
         subject_ref: subject_ref.to_owned(),
         client_id: client_id.to_owned(),
+        agent,
     })
 }
 
@@ -136,6 +171,11 @@ pub struct RecallConfig {
     pub token: zeroize::Zeroizing<String>,
     /// Hotel subject refs (32 hex) allowed to recall. Empty refuses everyone.
     pub subjects: Vec<String>,
+    /// Self mode: a Muninn key per agent, each for that agent's own vault.
+    /// Empty means the fixed `vault` above serves every caller. When set,
+    /// only callers with an attested agent on this map are served, and the
+    /// fixed vault is never read.
+    pub agent_tokens: std::collections::BTreeMap<String, zeroize::Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for RecallConfig {
@@ -144,6 +184,7 @@ impl std::fmt::Debug for RecallConfig {
             .field("base_url", &self.base_url)
             .field("vault", &self.vault)
             .field("subjects", &self.subjects.len())
+            .field("agents", &self.agent_tokens.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -186,6 +227,28 @@ pub fn parse_subjects(raw: &str) -> Result<Vec<String>> {
             Ok(s.to_ascii_lowercase())
         })
         .collect()
+}
+
+/// Parse a self-mode map, `agent=/abs/token/file,...`. Each agent's key is
+/// read from its own private file. Any malformed or repeated entry fails the
+/// whole map.
+pub fn parse_agent_tokens(
+    raw: &str,
+) -> Result<std::collections::BTreeMap<String, zeroize::Zeroizing<String>>> {
+    let mut tokens = std::collections::BTreeMap::new();
+    for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
+        let (agent, path) = entry
+            .split_once('=')
+            .context("agent vault entry must be agent=/path/to/token")?;
+        let agent = agent.trim();
+        ensure!(valid_agent(agent), "invalid agent name in agent vault map");
+        let token = read_private_token(Path::new(path.trim()))?;
+        ensure!(
+            tokens.insert(agent.to_owned(), token).is_none(),
+            "agent named twice in agent vault map"
+        );
+    }
+    Ok(tokens)
 }
 
 /// Read a secret from a private file: absolute path, regular file, not a
@@ -300,6 +363,12 @@ impl RecallProvider {
             "Muninn URL must be loopback http"
         );
         ensure!(valid_vault(&config.vault), "invalid Muninn vault name");
+        for agent in config.agent_tokens.keys() {
+            ensure!(
+                valid_agent(agent) && valid_vault(&self_vault(agent)),
+                "invalid agent in agent vault map"
+            );
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(MUNINN_TIMEOUT)
@@ -324,7 +393,24 @@ impl RecallProvider {
         self.config.subjects.contains(&subject).then_some(caller)
     }
 
-    async fn activate(&self, query: &str, limit: u64) -> Result<ActivateResponse> {
+    /// The vault and key for this caller. In self mode, only the caller's own
+    /// agent vault; otherwise the one fixed vault.
+    fn target(&self, caller: &Caller) -> Option<(String, &str)> {
+        if self.config.agent_tokens.is_empty() {
+            return Some((self.config.vault.clone(), self.config.token.as_str()));
+        }
+        let agent = caller.agent.as_deref()?;
+        let token = self.config.agent_tokens.get(agent)?;
+        Some((self_vault(agent), token.as_str()))
+    }
+
+    async fn activate(
+        &self,
+        vault: &str,
+        token: &str,
+        query: &str,
+        limit: u64,
+    ) -> Result<ActivateResponse> {
         let url = format!(
             "{}/api/activate",
             self.config.base_url.trim_end_matches('/')
@@ -332,9 +418,9 @@ impl RecallProvider {
         let mut response = self
             .client
             .post(url)
-            .bearer_auth(self.config.token.as_str())
+            .bearer_auth(token)
             .json(&ActivateRequest {
-                vault: &self.config.vault,
+                vault,
                 context: [query],
                 max_results: limit,
             })
@@ -360,16 +446,21 @@ impl RecallProvider {
         );
         let (query, limit) = parse_input(&task.parameters)?;
         let query_ref = reference(&query);
-        let Some(caller) = self.permitted(task) else {
+        let Some((caller, (vault, token))) = self
+            .permitted(task)
+            .and_then(|caller| self.target(&caller).map(|target| (caller, target)))
+        else {
             info!(event = "memory_recall", outcome = "not_permitted", %query_ref);
             return Ok(json!({"error": NOT_PERMITTED}));
         };
         let subject_ref = reference(&caller.subject_ref);
-        match self.activate(&query, limit).await {
+        let agent_ref = caller.agent.as_deref().map(reference).unwrap_or_default();
+        match self.activate(&vault, token, &query, limit).await {
             Ok(reply) => {
                 let answer = project(reply, limit);
                 let returned = answer["memories"].as_array().map_or(0, Vec::len);
-                info!(event = "memory_recall", outcome = "ok", returned, %query_ref, %subject_ref);
+                info!(event = "memory_recall", outcome = "ok", returned, %query_ref,
+                    %subject_ref, %agent_ref);
                 Ok(answer)
             }
             Err(err) => {

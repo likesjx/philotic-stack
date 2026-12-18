@@ -144,6 +144,30 @@ pub struct McpOAuthResource {
     pub scope: String,
     pub allowed_clients: Vec<String>,
     pub allowed_subjects: Vec<String>,
+    /// Agents each client app may name in the `agent` argument, keyed by
+    /// OAuth `client_id`. The client id says which app is calling (Claude
+    /// Duet, ChatGPT); the agent says which persona inside it. One connector
+    /// token serves every agent in an app, so the agent is declared, not
+    /// proven: this roster bounds which names each app may declare. Empty
+    /// (the default) means the binding takes no agent argument at all.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub client_agents: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// Name of the tool argument that carries the calling agent.
+pub const MCP_AGENT_ARGUMENT: &str = "agent";
+/// Longest agent name. Agent names are also Muninn vault suffixes.
+pub const MCP_AGENT_MAX_LEN: usize = 48;
+
+/// Agent names: `[a-z0-9_-]`, starting with a letter, at most 48 characters,
+/// so `self_agent-<name>` stays a valid Muninn vault name.
+pub fn valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MCP_AGENT_MAX_LEN
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
 }
 
 /// Introspection result the membrane attests for one OAuth caller. It is
@@ -211,7 +235,51 @@ impl McpOAuthResource {
         {
             return Err("oauth binding needs exact client and subject allowlists");
         }
+        for (client, agents) in &self.client_agents {
+            if !self.allowed_clients.contains(client)
+                || agents.is_empty()
+                || agents.len() > 64
+                || !agents.iter().all(|agent| valid_agent_name(agent))
+            {
+                return Err("oauth binding agent roster must name allowed clients and agents");
+            }
+        }
         Ok(())
+    }
+
+    /// Whether calls under this binding must name an agent.
+    pub fn requires_agent(&self) -> bool {
+        !self.client_agents.is_empty()
+    }
+
+    /// The agents an admitted client may name, if this binding has a roster.
+    pub fn agents_for(&self, client_id: &str) -> Option<&[String]> {
+        self.client_agents.get(client_id).map(Vec::as_slice)
+    }
+
+    /// Admit the agent a caller named, against the roster of the client the
+    /// issuer vouched for. Without a roster no agent may be named; with one,
+    /// the client must have a roster entry and the agent must be on it.
+    pub fn admit_agent(
+        &self,
+        client_id: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<String>, &'static str> {
+        if !self.requires_agent() {
+            return match agent {
+                None => Ok(None),
+                Some(_) => Err("binding takes no agent"),
+            };
+        }
+        let roster = self
+            .agents_for(client_id)
+            .ok_or("client has no agent roster")?;
+        let agent = agent.ok_or("agent required")?;
+        if roster.iter().any(|known| known == agent) {
+            Ok(Some(agent.to_owned()))
+        } else {
+            Err("agent not on client roster")
+        }
     }
 
     /// Admit an attested principal at `now` (unix seconds). Returns the
@@ -351,7 +419,91 @@ mod tests {
             scope: "intelligraph:task.read".into(),
             allowed_clients: vec!["claude".into()],
             allowed_subjects: vec!["owner".into()],
+            client_agents: Default::default(),
         }
+    }
+
+    fn rostered_binding() -> McpOAuthResource {
+        let mut binding = oauth_binding();
+        binding.allowed_clients.push("chatgpt".into());
+        binding
+            .client_agents
+            .insert("claude".into(), vec!["valentine".into(), "nora".into()]);
+        binding
+            .client_agents
+            .insert("chatgpt".into(), vec!["priti".into()]);
+        binding
+    }
+
+    #[test]
+    fn agent_roster_round_trips_and_old_bindings_still_parse() {
+        let scheme = McpAuthScheme::OAuthResource(rostered_binding());
+        round_trip(&scheme);
+        let wire = serde_json::to_value(McpAuthScheme::OAuthResource(oauth_binding())).unwrap();
+        assert!(
+            wire.get("client_agents").is_none(),
+            "empty roster is omitted"
+        );
+        let back: McpAuthScheme = serde_json::from_value(wire).unwrap();
+        assert_eq!(back, McpAuthScheme::OAuthResource(oauth_binding()));
+    }
+
+    #[test]
+    fn agent_roster_validation() {
+        assert!(rostered_binding().validate().is_ok());
+        let mut stranger = rostered_binding();
+        stranger
+            .client_agents
+            .insert("not-allowed".into(), vec!["x".into()]);
+        assert!(
+            stranger.validate().is_err(),
+            "roster for a client outside the allowlist"
+        );
+        let mut empty = rostered_binding();
+        empty.client_agents.insert("claude".into(), vec![]);
+        assert!(empty.validate().is_err());
+        for bad in [
+            "",
+            "Valentine",
+            "1nora",
+            "a b",
+            "nora/../x",
+            &"a".repeat(49),
+        ] {
+            let mut binding = rostered_binding();
+            binding
+                .client_agents
+                .insert("claude".into(), vec![bad.into()]);
+            assert!(binding.validate().is_err(), "accepted agent {bad:?}");
+        }
+        assert!(valid_agent_name("self-check_2"));
+    }
+
+    #[test]
+    fn agent_admission_follows_the_client_roster() {
+        let binding = rostered_binding();
+        assert_eq!(
+            binding.admit_agent("claude", Some("valentine")).unwrap(),
+            Some("valentine".into())
+        );
+        assert_eq!(
+            binding.admit_agent("chatgpt", Some("priti")).unwrap(),
+            Some("priti".into())
+        );
+        // An app can never name another app's agent.
+        assert!(binding.admit_agent("chatgpt", Some("valentine")).is_err());
+        assert!(binding.admit_agent("claude", Some("priti")).is_err());
+        assert!(
+            binding.admit_agent("claude", None).is_err(),
+            "agent required"
+        );
+        let mut partial = rostered_binding();
+        partial.client_agents.remove("chatgpt");
+        assert!(partial.admit_agent("chatgpt", Some("priti")).is_err());
+        // Without a roster the binding takes no agent at all.
+        let plain = oauth_binding();
+        assert_eq!(plain.admit_agent("claude", None).unwrap(), None);
+        assert!(plain.admit_agent("claude", Some("valentine")).is_err());
     }
 
     fn oauth_principal() -> McpOAuthPrincipal {

@@ -1,7 +1,9 @@
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use datasource::controller::DatasourceProvider;
 use datasource::runtime::{DatasourceGuestConfig, run_datasource_controller};
-use memory_recall_runner::{RecallConfig, RecallProvider, parse_subjects, read_private_token};
+use memory_recall_runner::{
+    RecallConfig, RecallProvider, parse_agent_tokens, parse_subjects, read_private_token,
+};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::info;
@@ -25,19 +27,49 @@ async fn main() -> Result<()> {
     );
     // No defaults for where or as whom: each must be set explicitly.
     let base_url = required("PHILOTIC_MEMORY_RECALL_MUNINN_URL")?;
-    let vault = required("PHILOTIC_MEMORY_RECALL_VAULT")?;
-    let token = read_private_token(&PathBuf::from(required(
-        "PHILOTIC_MEMORY_RECALL_TOKEN_FILE",
-    )?))?;
     // Unset or empty means nobody may recall.
     let subjects =
         parse_subjects(&std::env::var("PHILOTIC_MEMORY_RECALL_SUBJECTS").unwrap_or_default())?;
+    // Unset or empty: the fixed vault serves every caller. Set: self mode,
+    // each listed agent reads only `self_agent-<agent>` with its own key.
+    // Only an absent variable means unset: a non-Unicode value fails startup
+    // rather than silently falling back to the shared vault.
+    let agent_tokens = parse_agent_tokens(&match std::env::var(
+        "PHILOTIC_MEMORY_RECALL_AGENT_VAULTS",
+    ) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("PHILOTIC_MEMORY_RECALL_AGENT_VAULTS is not valid Unicode")
+        }
+    })?;
+    // A runner serves one fixed vault or, in self mode, only agent vaults:
+    // never both, so a self-mode runner holds no shared key at all.
+    let (vault, token) = if agent_tokens.is_empty() {
+        let vault = required("PHILOTIC_MEMORY_RECALL_VAULT")?;
+        let token = read_private_token(&PathBuf::from(required(
+            "PHILOTIC_MEMORY_RECALL_TOKEN_FILE",
+        )?))?;
+        (vault, token)
+    } else {
+        ensure!(
+            std::env::var_os("PHILOTIC_MEMORY_RECALL_VAULT").is_none()
+                && std::env::var_os("PHILOTIC_MEMORY_RECALL_TOKEN_FILE").is_none(),
+            "self mode takes no fixed vault or token file"
+        );
+        // Never read in self mode.
+        (
+            "self_agent".to_owned(),
+            zeroize::Zeroizing::new(String::new()),
+        )
+    };
 
     let config = RecallConfig {
         base_url,
         vault,
         token,
         subjects,
+        agent_tokens,
     };
     info!(
         guest_id,

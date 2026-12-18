@@ -840,3 +840,167 @@ async fn bearer_runner_payload_is_unchanged_by_oauth_support() {
         "bearer payload keeps its old shape"
     );
 }
+
+/// Re-provision the fixture endpoint with the IntelliGraph binding naming
+/// agents for the `claude` app.
+fn give_claude_an_agent_roster(fixture: &Fixture) {
+    let key = "__mcp_endpoint__:fixture";
+    let mut endpoint: serde_json::Value =
+        serde_json::from_str(&fixture.graph.get_config_value(key).unwrap().unwrap()).unwrap();
+    endpoint["tools"][1]["auth"]["client_agents"] =
+        serde_json::json!({"claude":["valentine","nora"]});
+    fixture
+        .graph
+        .set_config_value(key, &endpoint.to_string())
+        .unwrap();
+}
+
+fn ig_invocation_as(arguments: serde_json::Value) -> IpcRequest {
+    let IpcRequest::InvokeRunnerTool {
+        endpoint_id,
+        tool_name,
+        version,
+        caller_id,
+        session_id,
+        turn_id,
+        oauth_token,
+        ..
+    } = ig_invocation("", Some("good"))
+    else {
+        unreachable!()
+    };
+    IpcRequest::InvokeRunnerTool {
+        endpoint_id,
+        tool_name,
+        version,
+        arguments,
+        caller_id,
+        session_id,
+        turn_id,
+        oauth_token,
+    }
+}
+
+#[tokio::test]
+async fn an_agent_roster_names_the_agent_and_the_hotel_attests_it() {
+    let fixture = Fixture::new().await;
+    give_claude_an_agent_roster(&fixture);
+    let mut ig = ig_runner(&fixture).await;
+    assert!(advertise(&mut ig, ig_advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+
+    // Discovery shows the app its own roster as a required `agent` argument.
+    let IpcResponse::Standard {
+        ok: true,
+        data: Some(descriptor),
+        ..
+    } = membrane
+        .send_request(IpcRequest::GetRunnerTool {
+            endpoint_id: "fixture".into(),
+            tool_name: "ig.task.read".into(),
+            caller_id: String::new(),
+            oauth_token: bearer("good"),
+        })
+        .await
+        .unwrap()
+    else {
+        panic!("descriptor")
+    };
+    let schema = &descriptor["input_schema"];
+    assert!(
+        schema["required"]
+            .as_array()
+            .unwrap()
+            .contains(&"agent".into())
+    );
+    let hint = schema["properties"]["agent"]["description"]
+        .as_str()
+        .unwrap();
+    assert!(
+        hint.contains("valentine") && hint.contains("nora"),
+        "{hint}"
+    );
+
+    let base = serde_json::json!({"task_ref":"task:synthetic","expected_revision":3});
+    let with_agent = |agent: serde_json::Value| {
+        let mut arguments = base.clone();
+        arguments["agent"] = agent;
+        arguments
+    };
+    for refused in [
+        base.clone(),
+        with_agent("priti".into()),
+        with_agent("Valentine".into()),
+        with_agent(7.into()),
+    ] {
+        assert!(
+            matches!(
+                membrane
+                    .send_request(ig_invocation_as(refused.clone()))
+                    .await
+                    .unwrap(),
+                IpcResponse::Standard { ok: false, .. }
+            ),
+            "{refused}"
+        );
+    }
+
+    assert!(matches!(
+        membrane
+            .send_request(ig_invocation_as(with_agent("nora".into())))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: true, .. }
+    ));
+    let IpcResponse::InboundTask { task_json, .. } = ig.recv_task().await.unwrap() else {
+        panic!("ig runner task")
+    };
+    let task: serde_json::Value = serde_json::from_str(&task_json).unwrap();
+    assert_eq!(task["trust"]["agent"], "nora");
+    assert_eq!(task["trust"]["client_id"], "claude");
+    assert!(
+        task["arguments"].get("agent").is_none(),
+        "the declared agent is attested in trust, never passed as an argument"
+    );
+    assert_eq!(task["arguments"], base);
+}
+
+#[tokio::test]
+async fn a_binding_without_a_roster_refuses_a_declared_agent() {
+    let fixture = Fixture::new().await;
+    let mut ig = ig_runner(&fixture).await;
+    assert!(advertise(&mut ig, ig_advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+    let arguments =
+        serde_json::json!({"task_ref":"task:synthetic","expected_revision":3,"agent":"nora"});
+    assert!(matches!(
+        membrane
+            .send_request(ig_invocation_as(arguments))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+}
+
+#[tokio::test]
+async fn agent_stays_reserved_when_the_runner_contract_names_it() {
+    // A binding with no roster takes no agent, even where the runner's own
+    // contract defines one: the hotel never forwards it.
+    let fixture = Fixture::new().await;
+    let mut ig = ig_runner(&fixture).await;
+    let mut ad = ig_advertisement();
+    let schema = &mut ad.tools[0].input_schema;
+    schema["properties"]["agent"] =
+        serde_json::json!({"type":"string","minLength":1,"maxLength":48});
+    assert!(advertise(&mut ig, ad).await);
+    let mut membrane = fixture.membrane().await;
+    let arguments =
+        serde_json::json!({"task_ref":"task:synthetic","expected_revision":3,"agent":"nora"});
+    assert!(matches!(
+        membrane
+            .send_request(ig_invocation_as(arguments))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+}

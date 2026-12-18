@@ -95,9 +95,32 @@ fn provider(base_url: String, subjects: &[&str]) -> RecallProvider {
         vault: "default".into(),
         token: zeroize::Zeroizing::new("muninn-token".into()),
         subjects: subjects.iter().map(|s| s.to_string()).collect(),
+        agent_tokens: Default::default(),
     })
     .unwrap()
     .with_clock(clock)
+}
+
+/// A self-mode runner holding keys for `valentine` and `nora` only.
+fn self_provider(base_url: String) -> RecallProvider {
+    RecallProvider::new(RecallConfig {
+        base_url,
+        vault: "self_agent".into(),
+        token: zeroize::Zeroizing::new(String::new()),
+        subjects: vec![SUBJECT.into()],
+        agent_tokens: [("valentine", "valentine-key"), ("nora", "nora-key")]
+            .into_iter()
+            .map(|(a, k)| (a.to_string(), zeroize::Zeroizing::new(k.to_string())))
+            .collect(),
+    })
+    .unwrap()
+    .with_clock(clock)
+}
+
+fn agent_trust(agent: &str) -> Value {
+    let mut t = trust();
+    t["agent"] = json!(agent);
+    t
 }
 
 fn activations() -> Value {
@@ -308,10 +331,123 @@ fn config_debug_never_prints_the_token() {
         vault: "default".into(),
         token: zeroize::Zeroizing::new("do-not-print".into()),
         subjects: vec![SUBJECT.into()],
+        agent_tokens: [(
+            "valentine".to_string(),
+            zeroize::Zeroizing::new("agent-secret".to_string()),
+        )]
+        .into_iter()
+        .collect(),
     };
     let text = format!("{config:?}");
+    assert!(!text.contains("agent-secret"), "{text}");
     assert!(
         !text.contains("do-not-print") && !text.contains(SUBJECT),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn self_mode_reads_only_the_attested_agents_own_vault() {
+    let (url, seen) = fake_muninn(200, activations()).await;
+    let runner = self_provider(url);
+    for (agent, key) in [("valentine", "valentine-key"), ("nora", "nora-key")] {
+        let answer = runner
+            .answer(&call(Some(agent_trust(agent)), json!({"query": "trip"})))
+            .await
+            .unwrap();
+        assert_eq!(answer["total_found"], 3, "{agent}");
+        let seen = seen.lock().unwrap();
+        let (_, auth, body) = seen.last().unwrap();
+        assert_eq!(auth, &format!("Bearer {key}"));
+        assert_eq!(body["vault"], format!("self_agent-{agent}"));
+    }
+}
+
+#[tokio::test]
+async fn self_mode_refuses_callers_without_a_held_agent() {
+    let (url, seen) = fake_muninn(200, activations()).await;
+    let runner = self_provider(url);
+    let malformed = {
+        let mut t = trust();
+        t["agent"] = json!("Valentine");
+        t
+    };
+    let not_text = {
+        let mut t = trust();
+        t["agent"] = json!(7);
+        t
+    };
+    for (case, trust) in [
+        ("no agent", trust()),
+        ("agent without a key here", agent_trust("priti")),
+        ("malformed agent", malformed),
+        ("agent not text", not_text),
+    ] {
+        let answer = runner
+            .answer(&call(Some(trust), json!({"query": "trip"})))
+            .await
+            .unwrap();
+        assert_eq!(answer, json!({"error": NOT_PERMITTED}), "{case}");
+    }
+    // The agent named in the arguments is never read: it is not even allowed.
+    assert!(
+        runner
+            .answer(&call(
+                Some(trust()),
+                json!({"query": "trip", "agent": "valentine"})
+            ))
+            .await
+            .is_err()
+    );
+    assert!(seen.lock().unwrap().is_empty(), "Muninn was asked");
+}
+
+#[tokio::test]
+async fn a_fixed_vault_runner_ignores_the_agent_but_refuses_a_malformed_one() {
+    let (url, seen) = fake_muninn(200, activations()).await;
+    let runner = provider(url, &[SUBJECT]);
+    let answer = runner
+        .answer(&call(Some(agent_trust("priti")), json!({"query": "trip"})))
+        .await
+        .unwrap();
+    assert_eq!(answer["total_found"], 3);
+    assert_eq!(seen.lock().unwrap()[0].2["vault"], "default");
+    let mut bad = trust();
+    bad["agent"] = json!("");
+    let answer = runner
+        .answer(&call(Some(bad), json!({"query": "trip"})))
+        .await
+        .unwrap();
+    assert_eq!(answer, json!({"error": NOT_PERMITTED}));
+}
+
+#[test]
+fn agent_vault_map_parses_private_files_and_refuses_bad_entries() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let key = |name: &str, body: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, body).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        path.display().to_string()
+    };
+    let v = key("v", "v-key\n");
+    let n = key("n", "n-key");
+    assert!(parse_agent_tokens("").unwrap().is_empty());
+    let map = parse_agent_tokens(&format!(" valentine={v} , nora={n},")).unwrap();
+    assert_eq!(map["valentine"].as_str(), "v-key");
+    assert_eq!(map["nora"].as_str(), "n-key");
+    for bad in [
+        "valentine".to_string(),
+        format!("Valentine={v}"),
+        format!("9lives={v}"),
+        format!("valentine={v},valentine={n}"),
+        "valentine=relative/path".to_string(),
+        format!("{}={v}", "a".repeat(49)),
+    ] {
+        assert!(parse_agent_tokens(&bad).is_err(), "{bad}");
+    }
+    assert!(valid_agent("valentine") && valid_agent("agent-7_b"));
+    assert_eq!(self_vault("nora"), "self_agent-nora");
+    assert!(valid_vault(&self_vault(&"a".repeat(48))));
 }
