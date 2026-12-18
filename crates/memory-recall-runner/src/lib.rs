@@ -55,8 +55,8 @@ const MAX_CONCEPT: usize = 300;
 const MAX_TAGS: usize = 16;
 const MAX_TAG: usize = 64;
 /// Largest Muninn reply the runner will read.
-const MAX_REPLY_BYTES: usize = 1 << 20;
-const MUNINN_TIMEOUT: Duration = Duration::from_secs(3);
+pub(crate) const MAX_REPLY_BYTES: usize = 1 << 20;
+pub(crate) const MUNINN_TIMEOUT: Duration = Duration::from_secs(3);
 
 pub fn recall_descriptor() -> RunnerToolDescriptor {
     RunnerToolDescriptor {
@@ -136,9 +136,14 @@ pub fn self_vault(agent: &str) -> String {
 /// Accept only a Hotel-built OAuth resource trust context for this tool's
 /// scope that has not expired.
 pub fn caller_from_trust(trust: Option<&Value>, now: u64) -> Option<Caller> {
+    caller_with_scope(trust, now, REQUIRED_SCOPE)
+}
+
+/// As [`caller_from_trust`], for a tool bound to `scope`.
+pub fn caller_with_scope(trust: Option<&Value>, now: u64, scope: &str) -> Option<Caller> {
     let trust = trust?.as_object()?;
     if trust.get("scheme")?.as_str()? != "oauth_resource"
-        || trust.get("scope")?.as_str()? != REQUIRED_SCOPE
+        || trust.get("scope")?.as_str()? != scope
         || trust.get("expires_at")?.as_u64()? <= now
     {
         return None;
@@ -305,7 +310,7 @@ struct ActivationItem {
     confidence: f64,
 }
 
-fn clip(text: &str, max: usize) -> String {
+pub(crate) fn clip(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
@@ -339,11 +344,11 @@ fn project(reply: ActivateResponse, limit: u64) -> Value {
 }
 
 /// Opaque ref for telemetry: never log a query or subject in clear.
-fn reference(value: &str) -> String {
+pub(crate) fn reference(value: &str) -> String {
     blake3::hash(value.as_bytes()).to_hex()[..32].to_owned()
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -491,6 +496,8 @@ impl DatasourceProvider for RecallProvider {
         Ok(ProviderOutput::ResultSet(self.answer(task).await?))
     }
 }
+
+pub mod remember;
 
 #[cfg(test)]
 mod tests;

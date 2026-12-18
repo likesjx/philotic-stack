@@ -267,6 +267,13 @@
       "disposition": "named-exception",
       "authority": "Memory recall runner configuration bound by the hotel to the Memory resource",
       "note": "Read-only Muninn recall client. The base URL must be loopback http (valid_base_url accepts only 127.0.0.1 or [::1]), redirects are disabled, and each call has a 3 s timeout; it has no caller-controlled upstream."
+    },
+    {
+      "path": "crates/memory-recall-runner/src/remember.rs",
+      "traffic_classes": ["local-resource"],
+      "disposition": "named-exception",
+      "authority": "Memory remember runner configuration bound by the hotel to an OAuth Memory binding with scope memory:remember",
+      "note": "Muninn write client for the single remember tool (POST /api/engrams, new engrams only). Same limits as the recall client: the base URL must pass valid_base_url (loopback http only), redirects are disabled, each call has the 3 s timeout; it has no caller-controlled upstream."
     }
   ],
   "migrated_callers": [

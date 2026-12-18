@@ -982,6 +982,171 @@ async fn a_binding_without_a_roster_refuses_a_declared_agent() {
     ));
 }
 
+// ── The one write surface ────────────────────────────────────────────────────
+
+fn remember_advertisement() -> RunnerToolAdvertisement {
+    RunnerToolAdvertisement {
+        protocol_version: 1,
+        revision: 1,
+        tools: vec![RunnerToolDescriptor {
+            name: "muninn.remember".into(),
+            version: 1,
+            description: "synthetic write".into(),
+            read_only: false,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                "required":["concept","content"],
+                "properties":{"concept":{"type":"string","minLength":1,"maxLength":200},
+                    "content":{"type":"string","minLength":1,"maxLength":4000}}}),
+        }],
+    }
+}
+
+/// Enroll a remember runner and expose its tool on the fixture endpoint
+/// under `auth`.
+fn add_remember_tool(fixture: &Fixture, auth: serde_json::Value) {
+    fixture
+        .graph
+        .upsert_guest(&GuestRecord {
+            hotel_name: "fixture".into(),
+            guest_id: "remember-fixture".into(),
+            role: "memory-remember-runner".into(),
+            config_json: "{}".into(),
+            is_active: true,
+            active_pid: None,
+            last_active_at: None,
+        })
+        .unwrap();
+    let key = "__mcp_endpoint__:fixture";
+    let mut endpoint: serde_json::Value =
+        serde_json::from_str(&fixture.graph.get_config_value(key).unwrap().unwrap()).unwrap();
+    let target = serde_json::json!({"kind":"runner_tool","runner_id":"remember-fixture",
+        "tool_name":"muninn.remember","version":1});
+    endpoint["tools"].as_array_mut().unwrap().push(serde_json::json!({
+        "name":"muninn.remember_personal","description":"must be replaced",
+        "input_schema":{"type":"object"},
+        "inbound_transform":{"kind":"field_map","action":"muninn.remember","target":target,"mappings":[]},
+        "outbound_transform":{"kind":"pass_through"},"auth":auth}));
+    endpoint["preapproval_rules"].as_array_mut().unwrap().push(
+        serde_json::json!({"action_pattern":"muninn.remember","target":target,
+            "approved_by_turn":"synthetic-fixture","approved_at":unix_ts(),
+            "expires_at":unix_ts()+60}),
+    );
+    fixture
+        .graph
+        .set_config_value(key, &endpoint.to_string())
+        .unwrap();
+}
+
+fn remember_invocation(caller: &str, token: Option<&str>) -> IpcRequest {
+    IpcRequest::InvokeRunnerTool {
+        endpoint_id: "fixture".into(),
+        tool_name: "muninn.remember_personal".into(),
+        version: 1,
+        arguments: serde_json::json!({"concept":"Organ practice","content":"Hymns"}),
+        caller_id: caller.into(),
+        session_id: "session-w".into(),
+        turn_id: "turn-w".into(),
+        oauth_token: token.and_then(bearer),
+    }
+}
+
+#[tokio::test]
+async fn only_the_remember_role_publishes_a_write_tool() {
+    let fixture = Fixture::new().await;
+    add_remember_tool(&fixture, oauth_binding());
+    let mut recall = fixture
+        .connect(
+            "memory-fixture",
+            "memory-recall-runner",
+            vec!["muninn.remember".into()],
+        )
+        .await;
+    assert!(
+        !advertise(&mut recall, remember_advertisement()).await,
+        "the recall role stays read-only"
+    );
+    let mut remember = fixture
+        .connect(
+            "remember-fixture",
+            "memory-remember-runner",
+            vec!["muninn.remember".into(), "muninn.recall".into()],
+        )
+        .await;
+    let mut outside = remember_advertisement();
+    outside.tools[0].name = "muninn.recall".into();
+    assert!(
+        !advertise(&mut remember, outside).await,
+        "the remember role publishes only muninn.remember*"
+    );
+    assert!(advertise(&mut remember, remember_advertisement()).await);
+}
+
+#[tokio::test]
+async fn a_write_tool_is_reached_only_through_an_oauth_binding() {
+    let fixture = Fixture::new().await;
+    add_remember_tool(&fixture, oauth_binding());
+    let mut remember = fixture
+        .connect(
+            "remember-fixture",
+            "memory-remember-runner",
+            vec!["muninn.remember".into()],
+        )
+        .await;
+    assert!(advertise(&mut remember, remember_advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+    for denied in [
+        remember_invocation("", None),
+        remember_invocation("", Some("wrong-scope")),
+        remember_invocation("", Some("other-subject")),
+    ] {
+        assert!(matches!(
+            membrane.send_request(denied).await.unwrap(),
+            IpcResponse::Standard { ok: false, .. }
+        ));
+    }
+    assert!(matches!(
+        membrane
+            .send_request(remember_invocation("", Some("good")))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: true, .. }
+    ));
+    let IpcResponse::InboundTask { task_json, .. } = remember.recv_task().await.unwrap() else {
+        panic!("remember runner task")
+    };
+    let task: serde_json::Value = serde_json::from_str(&task_json).unwrap();
+    assert_eq!(task["tool_name"], "muninn.remember");
+    assert_eq!(task["trust"]["scheme"], "oauth_resource");
+}
+
+#[tokio::test]
+async fn a_write_tool_behind_a_bearer_grant_is_never_served() {
+    let fixture = Fixture::new().await;
+    let now = unix_ts();
+    add_remember_tool(
+        &fixture,
+        serde_json::json!({"scheme":"bearer_token","grants":[{"token_id":"fixture-caller",
+            "vault_ref":"synthetic","scopes":["muninn.remember_personal"],"expires_at":now+60}]}),
+    );
+    let mut remember = fixture
+        .connect(
+            "remember-fixture",
+            "memory-remember-runner",
+            vec!["muninn.remember".into()],
+        )
+        .await;
+    assert!(advertise(&mut remember, remember_advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+    assert!(!visible(&mut membrane, "fixture", "muninn.remember_personal").await);
+    assert!(matches!(
+        membrane
+            .send_request(remember_invocation("fixture-caller", None))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+}
+
 #[tokio::test]
 async fn agent_stays_reserved_when_the_runner_contract_names_it() {
     // A binding with no roster takes no agent, even where the runner's own
@@ -999,6 +1164,38 @@ async fn agent_stays_reserved_when_the_runner_contract_names_it() {
     assert!(matches!(
         membrane
             .send_request(ig_invocation_as(arguments))
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: false, .. }
+    ));
+}
+
+#[tokio::test]
+async fn a_write_role_claiming_read_only_is_still_oauth_only() {
+    // The role, not the runner's own read_only claim, decides: a remember
+    // runner that calls its tool read-only still never reaches a bearer.
+    let fixture = Fixture::new().await;
+    let now = unix_ts();
+    add_remember_tool(
+        &fixture,
+        serde_json::json!({"scheme":"bearer_token","grants":[{"token_id":"fixture-caller",
+            "vault_ref":"synthetic","scopes":["muninn.remember_personal"],"expires_at":now+60}]}),
+    );
+    let mut remember = fixture
+        .connect(
+            "remember-fixture",
+            "memory-remember-runner",
+            vec!["muninn.remember".into()],
+        )
+        .await;
+    let mut claims_read_only = remember_advertisement();
+    claims_read_only.tools[0].read_only = true;
+    assert!(advertise(&mut remember, claims_read_only).await);
+    let mut membrane = fixture.membrane().await;
+    assert!(!visible(&mut membrane, "fixture", "muninn.remember_personal").await);
+    assert!(matches!(
+        membrane
+            .send_request(remember_invocation("fixture-caller", None))
             .await
             .unwrap(),
         IpcResponse::Standard { ok: false, .. }
