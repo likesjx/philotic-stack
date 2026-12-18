@@ -22,6 +22,9 @@ pub struct RunnerToolAdvertisement {
     pub tools: Vec<RunnerToolDescriptor>,
 }
 
+/// The most properties a runner contract may hold.
+pub const MAX_PROPERTIES: usize = 16;
+
 impl RunnerToolDescriptor {
     fn supported_schema(&self) -> bool {
         let Some(root) = self.input_schema.as_object() else {
@@ -34,7 +37,7 @@ impl RunnerToolDescriptor {
             ["type", "properties", "required", "additionalProperties"].contains(&key.as_str())
         }) && self.input_schema["type"] == "object"
             && self.input_schema["additionalProperties"] == false
-            && properties.len() <= 16
+            && properties.len() <= MAX_PROPERTIES
             && self.input_schema["required"]
                 .as_array()
                 .is_some_and(|required| {
@@ -120,12 +123,14 @@ impl RunnerToolDescriptor {
     /// the runner's own schema plus a required `agent` string naming one of
     /// `agents`. The hotel checks the agent against the client's roster and
     /// strips it before the runner sees the arguments, so the runner's own
-    /// contract never changes. `None` when the runner already uses the name.
+    /// contract never changes. `None` when the runner already uses the name,
+    /// or already has the most properties a contract may hold, so the added
+    /// argument would make every call fail validation.
     pub fn with_agent_argument(&self, agents: &[String]) -> Option<Self> {
         use crate::mcp_route::{MCP_AGENT_ARGUMENT, MCP_AGENT_MAX_LEN};
         let mut schema = self.input_schema.clone();
         let properties = schema.get_mut("properties")?.as_object_mut()?;
-        if properties.contains_key(MCP_AGENT_ARGUMENT) {
+        if properties.contains_key(MCP_AGENT_ARGUMENT) || properties.len() >= MAX_PROPERTIES {
             return None;
         }
         properties.insert(
@@ -143,7 +148,7 @@ impl RunnerToolDescriptor {
         }
         Some(Self {
             description: format!(
-                "{} Name yourself in `agent` so the answer comes from your memory.",
+                "{} Name yourself in `agent`: the call is checked against your app's agents and recorded as yours.",
                 self.description
             ),
             input_schema: schema,
@@ -223,5 +228,16 @@ mod tests {
             .is_err());
         // A runner that already uses the name is never extended.
         assert!(with.with_agent_argument(&agents).is_none());
+        // Neither is a full contract: the extra argument would make every
+        // call fail validation.
+        let mut full = recall();
+        let properties = full.input_schema["properties"].as_object_mut().unwrap();
+        for n in properties.len()..MAX_PROPERTIES {
+            properties.insert(format!("p{n}"), json!({"type": "string"}));
+        }
+        assert!(full.supported_schema());
+        assert!(full.with_agent_argument(&agents).is_none());
+        // The added sentence fits read and write tools alike.
+        assert!(!with.description.contains("answer comes from"));
     }
 }
