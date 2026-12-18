@@ -442,9 +442,9 @@ impl IpcServer {
                 let agents = binding
                     .agents_for(&principal.client_id)
                     .ok_or_else(|| anyhow::anyhow!("client has no agent roster"))?;
-                descriptor
-                    .with_agent_argument(agents)
-                    .ok_or_else(|| anyhow::anyhow!("runner contract already names an agent"))?
+                descriptor.with_agent_argument(agents).ok_or_else(|| {
+                    anyhow::anyhow!("runner contract cannot take an agent argument")
+                })?
             }
             _ => descriptor.clone(),
         };
@@ -554,13 +554,16 @@ impl IpcServer {
             let mut arguments = arguments;
             let agent = match (config.effective_auth(spec), principal) {
                 (McpAuthScheme::OAuthResource(binding), Some(principal)) => {
-                    let named = if binding.requires_agent() {
-                        arguments
-                            .as_object_mut()
-                            .and_then(|object| object.remove(MCP_AGENT_ARGUMENT))
-                    } else {
-                        None
-                    };
+                    // `agent` is reserved on every OAuth binding: it always
+                    // leaves the arguments, and a binding without a roster
+                    // refuses it, even where a runner's own contract names it.
+                    let named = arguments
+                        .as_object_mut()
+                        .and_then(|object| object.remove(MCP_AGENT_ARGUMENT));
+                    anyhow::ensure!(
+                        named.as_ref().is_none_or(serde_json::Value::is_string),
+                        "agent must be a string"
+                    );
                     binding
                         .admit_agent(
                             &principal.client_id,

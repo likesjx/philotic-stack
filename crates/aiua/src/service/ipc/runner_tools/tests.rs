@@ -1141,6 +1141,23 @@ async fn a_write_tool_behind_a_bearer_grant_is_never_served() {
     assert!(matches!(
         membrane
             .send_request(remember_invocation("fixture-caller", None))
+#[tokio::test]
+async fn agent_stays_reserved_when_the_runner_contract_names_it() {
+    // A binding with no roster takes no agent, even where the runner's own
+    // contract defines one: the hotel never forwards it.
+    let fixture = Fixture::new().await;
+    let mut ig = ig_runner(&fixture).await;
+    let mut ad = ig_advertisement();
+    let schema = &mut ad.tools[0].input_schema;
+    schema["properties"]["agent"] =
+        serde_json::json!({"type":"string","minLength":1,"maxLength":48});
+    assert!(advertise(&mut ig, ad).await);
+    let mut membrane = fixture.membrane().await;
+    let arguments =
+        serde_json::json!({"task_ref":"task:synthetic","expected_revision":3,"agent":"nora"});
+    assert!(matches!(
+        membrane
+            .send_request(ig_invocation_as(arguments))
             .await
             .unwrap(),
         IpcResponse::Standard { ok: false, .. }

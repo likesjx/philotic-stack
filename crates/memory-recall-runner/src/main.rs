@@ -44,9 +44,17 @@ async fn main() -> Result<()> {
         parse_subjects(&std::env::var("PHILOTIC_MEMORY_RECALL_SUBJECTS").unwrap_or_default())?;
     // Unset or empty: the fixed vault serves every caller. Set: self mode,
     // each listed agent reads only `self_agent-<agent>` with its own key.
-    let agent_tokens = parse_agent_tokens(
-        &std::env::var("PHILOTIC_MEMORY_RECALL_AGENT_VAULTS").unwrap_or_default(),
-    )?;
+    // Only an absent variable means unset: a non-Unicode value fails startup
+    // rather than silently falling back to the shared vault.
+    let agent_tokens = parse_agent_tokens(&match std::env::var(
+        "PHILOTIC_MEMORY_RECALL_AGENT_VAULTS",
+    ) {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => String::new(),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            anyhow::bail!("PHILOTIC_MEMORY_RECALL_AGENT_VAULTS is not valid Unicode")
+        }
+    })?;
     // A runner serves one fixed vault or, in self mode, only agent vaults:
     // never both, so a self-mode runner holds no shared key at all.
     let (vault, token) = if agent_tokens.is_empty() {
