@@ -50,13 +50,11 @@ clients at a remote graph.
 
 1. `graph_next_task` → scored work recommendation with conflict avoidance
 2. `graph_context_for` → one-call context: proposal + seams + code + verification + diagram
-3. `session_start` → claim the work, visible on dashboard
-4. *(do the work)*
-5. `graph_impact` → blast-radius analysis before committing
-6. `graph_record_test_run` → record test results (pass/fail counts) for verification tracking
-7. `graph_decide` → record what you did and why
-8. `session_close` → release claim
-9. `graph_scan` → update graph and auto-persist PlantUML diagrams
+3. *(do the work)*
+4. `graph_impact` → blast-radius analysis before committing
+5. `graph_record_test_run` → record test results (pass/fail counts) for verification tracking
+6. `graph_decide` → record what you did and why; the session receipt stays local
+7. `graph_scan` → update graph and auto-persist PlantUML diagrams
 
 **Test Recording** (automated via `just test-and-record`):
 
@@ -318,14 +316,15 @@ Before substantial edits:
 
 ### 5.1.1 Graph Session Protocol
 
-When starting meaningful work on a proposal or seam:
+Claude sessions do not call `session_start`, `session_activity` or `session_close`.
+`session_start` opens a workstream per seam, `session_close` closes that whole linked workstream (even if another session is still working it) and adds the session's usage to it again on every close, and `session_activity` adds usage on every call.
+Record the outcome of meaningful work with `graph_decide` instead; the session receipt
+stays local. The unattended graph runner is the one exception: it reports
+`session_activity` on its own session only (see `$graph-task-runner`). A server-side fix
+(a close that cannot double count or close a shared workstream) is a later item.
 
-1. call `session_start` with your agent name, session ID, and the target seam/proposal
-2. call `session_activity` to report progress (files touched, phase changes)
-3. call `session_close` when done
-
-This creates visibility for all agents and prevents conflicting work.
-The dashboard (`graph_agent_dashboard` or `GET /api/dashboard`) shows all active sessions.
+Check `graph_agent_dashboard` (or `GET /api/dashboard`) before starting, to see what other
+agents have in flight.
 
 ### 5.2 Smallest Honest Slice
 
