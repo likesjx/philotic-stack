@@ -79,9 +79,162 @@ pub struct LocalProcessMaterializer {
     native_runtime: Option<Arc<super::native_authority::runtime::Runtime>>,
     protected_children: HashMap<String, super::protected_local_guest::ProtectedLocalGuest>,
     children: HashMap<String, tokio::process::Child>,
+    /// Guests spawned with `"process_group": true`: their process group id
+    /// and stop grace. Kept apart from `children` so a group whose leader
+    /// already died can still be swept before the guest is respawned.
+    process_groups: HashMap<String, GuestProcessGroup>,
     db_path: String,
     hotel_socket: Option<String>,
     stderr_tx: Option<mpsc::Sender<GuestStderrLine>>,
+}
+
+/// Default time a process-group guest gets between SIGTERM and SIGKILL.
+const DEFAULT_GROUP_STOP_GRACE_MS: u64 = 5_000;
+/// Upper bound on a configured stop grace, so a typo can't stall reclaim.
+const MAX_GROUP_STOP_GRACE_MS: u64 = 60_000;
+/// After SIGKILL, how long to wait for the group to drain before reporting
+/// survivors.
+const GROUP_KILL_SETTLE_MS: u64 = 1_000;
+
+#[derive(Clone, Copy, Debug)]
+struct GuestProcessGroup {
+    pgid: i32,
+    stop_grace: std::time::Duration,
+}
+
+/// Opt-in process-group supervision read from a guest's `config_json`:
+/// `"process_group": true` and an optional `"stop_grace_ms"`.
+fn guest_process_group_grace(config_json: &serde_json::Value) -> Option<std::time::Duration> {
+    if !config_json
+        .get("process_group")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let ms = config_json
+        .get("stop_grace_ms")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_GROUP_STOP_GRACE_MS)
+        .min(MAX_GROUP_STOP_GRACE_MS);
+    Some(std::time::Duration::from_millis(ms))
+}
+
+/// Outcome of retiring a guest's process group.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum GroupRetirement {
+    /// Every member exited within the stop grace after SIGTERM.
+    Graceful,
+    /// The grace ran out; SIGKILL emptied the group.
+    Killed,
+    /// Members were still alive after SIGKILL and the settle window.
+    Survivors(Vec<u32>),
+}
+
+/// Live (non-zombie) members of a process group. `kill(-pgid, 0)` answers
+/// "is anything in the group" cheaply; zombies count there, so a non-empty
+/// answer is confirmed against `ps`, which both Linux and macOS support with
+/// these flags.
+fn live_group_members(pgid: i32) -> Vec<u32> {
+    if pgid <= 1 {
+        return Vec::new();
+    }
+    // SAFETY: signal 0 only checks for existence and permission.
+    let rc = unsafe { libc::kill(-pgid, 0) };
+    if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+        return Vec::new();
+    }
+    let Ok(output) = ProcessCommand::new("ps")
+        .args(["-A", "-o", "pid=,pgid=,stat="])
+        .stderr(Stdio::null())
+        .output()
+    else {
+        // Can't list: be honest that the group is not proven empty.
+        return vec![0];
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut cols = line.split_whitespace();
+            let pid = cols.next()?.parse::<u32>().ok()?;
+            let group = cols.next()?.parse::<i32>().ok()?;
+            let stat = cols.next().unwrap_or("");
+            (group == pgid && !stat.starts_with('Z')).then_some(pid)
+        })
+        .collect()
+}
+
+fn signal_group(pgid: i32, signal: i32) {
+    if pgid > 1 {
+        // SAFETY: a negative pid addresses the process group; pgid > 1 keeps
+        // this away from 0 (our own group) and -1 (every process).
+        unsafe {
+            libc::kill(-pgid, signal);
+        }
+    }
+}
+
+/// Stop a whole process group: SIGTERM, wait up to `grace` for it to empty
+/// (reaping the leader if we still hold it), then SIGKILL and verify. This is
+/// the descendant-retirement step a PID-only kill misses: a guest that
+/// spawned helpers (git, mempalace, a shell pipeline) leaves them running
+/// when only its own PID is killed.
+async fn retire_process_group(
+    group: GuestProcessGroup,
+    mut leader: Option<&mut tokio::process::Child>,
+) -> GroupRetirement {
+    let pgid = group.pgid;
+    signal_group(pgid, libc::SIGTERM);
+    let deadline = tokio::time::Instant::now() + group.stop_grace;
+    loop {
+        if let Some(child) = leader.as_deref_mut() {
+            let _ = child.try_wait();
+        }
+        if live_group_members(pgid).is_empty() {
+            if let Some(child) = leader.as_deref_mut() {
+                let _ = child.wait().await;
+            }
+            return GroupRetirement::Graceful;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    signal_group(pgid, libc::SIGKILL);
+    if let Some(child) = leader.as_deref_mut() {
+        let _ = child.start_kill();
+        let _ = child.wait().await;
+    }
+    let settle =
+        tokio::time::Instant::now() + std::time::Duration::from_millis(GROUP_KILL_SETTLE_MS);
+    loop {
+        let members = live_group_members(pgid);
+        if members.is_empty() {
+            return GroupRetirement::Killed;
+        }
+        if tokio::time::Instant::now() >= settle {
+            return GroupRetirement::Survivors(members);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+fn log_group_retirement(guest_id: &str, pgid: i32, outcome: &GroupRetirement) {
+    match outcome {
+        GroupRetirement::Graceful => info!(
+            "Retired process group {} for Guest [{}] gracefully after SIGTERM.",
+            pgid, guest_id
+        ),
+        GroupRetirement::Killed => warn!(
+            "Process group {} for Guest [{}] outlived its stop grace; SIGKILL emptied it.",
+            pgid, guest_id
+        ),
+        GroupRetirement::Survivors(pids) => error!(
+            "Process group {} for Guest [{}] still has live members after SIGKILL: {:?}",
+            pgid, guest_id, pids
+        ),
+    }
 }
 
 impl LocalProcessMaterializer {
@@ -90,6 +243,7 @@ impl LocalProcessMaterializer {
             native_runtime: None,
             protected_children: HashMap::new(),
             children: HashMap::new(),
+            process_groups: HashMap::new(),
             db_path: db_path.into(),
             hotel_socket: None,
             stderr_tx: None,
@@ -385,6 +539,13 @@ impl Materializer for LocalProcessMaterializer {
             );
         }
         self.children.remove(guest_id);
+        // A process-group guest whose leader already died can leave helpers
+        // behind in its group. Retire them before starting a replacement, so
+        // a respawn never runs next to its predecessor's descendants.
+        if let Some(stale) = self.process_groups.remove(guest_id) {
+            let outcome = retire_process_group(stale, None).await;
+            log_group_retirement(guest_id, stale.pgid, &outcome);
+        }
 
         if let Some(cmd) = config_json.get("command").and_then(|c| c.as_str()) {
             // Resolve binary path: if PHILOTIC_BIN_DIR is set and the command is not
@@ -435,6 +596,17 @@ impl Materializer for LocalProcessMaterializer {
             } else {
                 None
             };
+
+            // Protected (native-authority) guests keep their own lifecycle;
+            // process-group supervision applies to ordinary children only.
+            let group_grace = if protected.is_none() {
+                guest_process_group_grace(config_json)
+            } else {
+                None
+            };
+            if group_grace.is_some() {
+                command.process_group(0);
+            }
 
             let mut child = command.spawn().with_context(|| {
                 format!(
@@ -503,6 +675,12 @@ impl Materializer for LocalProcessMaterializer {
                 .with_native_authority(runtime.authority.clone())?;
                 self.protected_children.insert(guest_id.into(), protected);
             } else {
+                if let (Some(stop_grace), Ok(pgid)) = (group_grace, i32::try_from(child_pid)) {
+                    if pgid > 1 {
+                        self.process_groups
+                            .insert(guest_id.to_string(), GuestProcessGroup { pgid, stop_grace });
+                    }
+                }
                 self.children.insert(guest_id.to_string(), child);
             }
 
@@ -524,6 +702,12 @@ impl Materializer for LocalProcessMaterializer {
                 .is_some_and(|r| r.selected(guest_id)),
             "no owned protected child; refusing PID fallback"
         );
+        if let Some(group) = self.process_groups.remove(guest_id) {
+            let mut child = self.children.remove(guest_id);
+            let outcome = retire_process_group(group, child.as_mut()).await;
+            log_group_retirement(guest_id, group.pgid, &outcome);
+            return Ok(());
+        }
         if let Some(mut child) = self.children.remove(guest_id) {
             let pid = child.id().unwrap_or(0);
             match child.start_kill() {
@@ -3115,6 +3299,200 @@ mod tests {
             .expect("separate-unit mode still lets a direct spawn return");
         let _ = materializer.reclaim_guest("web").await;
         assert!(!key_file.exists());
+    }
+
+    fn read_pid_file(path: &std::path::Path) -> u32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<u32>() {
+                    return pid;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("no pid written to {}", path.display());
+    }
+
+    fn wait_until_gone(pid: u32) -> bool {
+        for _ in 0..40 {
+            if !LocalProcessMaterializer::pid_exists(pid) {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        false
+    }
+
+    fn kill_leftover(pid: u32) {
+        let _ = std::process::Command::new("/bin/kill")
+            .args(["-9", &pid.to_string()])
+            .status();
+    }
+
+    #[test]
+    fn process_group_is_opt_in_with_bounded_grace() {
+        assert_eq!(guest_process_group_grace(&json!({"command": "x"})), None);
+        assert_eq!(
+            guest_process_group_grace(&json!({"process_group": false})),
+            None
+        );
+        assert_eq!(
+            guest_process_group_grace(&json!({"process_group": true})),
+            Some(std::time::Duration::from_millis(
+                DEFAULT_GROUP_STOP_GRACE_MS
+            ))
+        );
+        assert_eq!(
+            guest_process_group_grace(&json!({"process_group": true, "stop_grace_ms": 250})),
+            Some(std::time::Duration::from_millis(250))
+        );
+        assert_eq!(
+            guest_process_group_grace(&json!({"process_group": true, "stop_grace_ms": 9_999_999})),
+            Some(std::time::Duration::from_millis(MAX_GROUP_STOP_GRACE_MS))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_reclaim_retires_descendants() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut materializer = LocalProcessMaterializer::new(":memory:");
+        let leader = materializer
+            .spawn_guest(
+                "ig",
+                &json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", format!("sleep 300 & echo $! > '{}'; wait", pid_file.display())],
+                    "process_group": true,
+                    "stop_grace_ms": 2000
+                }),
+            )
+            .await
+            .unwrap();
+        let grandchild = read_pid_file(&pid_file);
+        assert!(LocalProcessMaterializer::pid_exists(grandchild));
+        let pgid: i32 = leader.parse().unwrap();
+        assert_eq!(unsafe { libc::getpgid(grandchild as i32) }, pgid);
+
+        materializer.reclaim_guest("ig").await.unwrap();
+
+        let gone = wait_until_gone(grandchild);
+        if !gone {
+            kill_leftover(grandchild);
+        }
+        assert!(gone, "grandchild {grandchild} outlived reclaim");
+        assert!(live_group_members(pgid).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn process_group_reclaim_escalates_when_sigterm_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let mut materializer = LocalProcessMaterializer::new(":memory:");
+        materializer
+            .spawn_guest(
+                "stubborn",
+                &json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", format!(
+                        "trap '' TERM; sleep 300 & echo $! > '{}'; while :; do sleep 1; done",
+                        pid_file.display()
+                    )],
+                    "process_group": true,
+                    "stop_grace_ms": 300
+                }),
+            )
+            .await
+            .unwrap();
+        let grandchild = read_pid_file(&pid_file);
+
+        let started = std::time::Instant::now();
+        materializer.reclaim_guest("stubborn").await.unwrap();
+
+        let gone = wait_until_gone(grandchild);
+        if !gone {
+            kill_leftover(grandchild);
+        }
+        assert!(gone, "SIGKILL escalation left grandchild {grandchild}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn respawn_sweeps_a_dead_leaders_group() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("orphan.pid");
+        let mut materializer = LocalProcessMaterializer::new(":memory:");
+        // The leader exits at once and leaves a helper behind in its group.
+        materializer
+            .spawn_guest(
+                "crashy",
+                &json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", format!("sleep 300 & echo $! > '{}'", pid_file.display())],
+                    "process_group": true,
+                    "stop_grace_ms": 500
+                }),
+            )
+            .await
+            .unwrap();
+        let orphan = read_pid_file(&pid_file);
+        assert!(LocalProcessMaterializer::pid_exists(orphan));
+
+        // Respawn once the tracked leader has exited.
+        let mut respawned = false;
+        for _ in 0..40 {
+            match materializer
+                .spawn_guest(
+                    "crashy",
+                    &json!({"command": "/bin/sh", "args": ["-c", "exit 0"]}),
+                )
+                .await
+            {
+                Ok(_) => {
+                    respawned = true;
+                    break;
+                }
+                Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+            }
+        }
+        assert!(respawned, "leader never exited");
+        let gone = wait_until_gone(orphan);
+        if !gone {
+            kill_leftover(orphan);
+        }
+        assert!(
+            gone,
+            "respawn left the previous group's helper {orphan} running"
+        );
+        let _ = materializer.reclaim_guest("crashy").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn default_reclaim_stays_pid_only() {
+        // Documents the gap the opt-in closes: without "process_group", a
+        // PID-only reclaim leaves the guest's helper running.
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("helper.pid");
+        let mut materializer = LocalProcessMaterializer::new(":memory:");
+        materializer
+            .spawn_guest(
+                "legacy",
+                &json!({
+                    "command": "/bin/sh",
+                    "args": ["-c", format!("sleep 300 & echo $! > '{}'; wait", pid_file.display())]
+                }),
+            )
+            .await
+            .unwrap();
+        let helper = read_pid_file(&pid_file);
+        materializer.reclaim_guest("legacy").await.unwrap();
+        let survived = LocalProcessMaterializer::pid_exists(helper);
+        kill_leftover(helper);
+        assert!(survived, "expected the PID-only path to miss the helper");
     }
 
     fn wait_for_dump(path: &std::path::Path) -> String {
