@@ -1,3 +1,4 @@
+pub mod audit;
 pub mod code;
 pub mod docs;
 pub mod git;
@@ -152,7 +153,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
             // Note: We can't actually do the embedding here without async runtime
             // and the ONNX client. For now, we log that there are unembedded nodes.
             // A background task or manual batch embed should be used.
-            eprintln!(
+            scan_warn!(
                 "[scan] Found {} unembedded proposals. Run: graph_embed_batch with kind=proposal",
                 unembedded.len()
             );
@@ -174,7 +175,7 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
 
     let restored = engine.restore_embeddings(&embedding_snapshot).unwrap_or(0);
     if restored > 0 {
-        eprintln!("[scan] restored {} embeddings across rescan", restored);
+        scan_warn!("[scan] restored {} embeddings across rescan", restored);
     }
 
     // Record scan completion so freshness is observable (surfaced as last_scan in /api/status)
@@ -192,4 +193,122 @@ pub fn full_scan(root: &Path, config: &ScanConfig, engine: &mut GraphEngine) -> 
     });
 
     Ok(result)
+}
+
+/// A `git` command that reads a repository without writing to it.
+///
+/// Every Git call the scanner and the scan audit make goes through this, so
+/// the settings do not depend on the caller's environment:
+///
+/// - every inherited `GIT_*` variable is removed, so nothing can point Git at
+///   another repository, index, object store or config (`GIT_DIR`,
+///   `GIT_INDEX_FILE`, `GIT_CONFIG_PARAMETERS` and the rest);
+/// - `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`, so a status or diff
+///   never refreshes and rewrites the index;
+/// - `core.fsmonitor=false`, so no fsmonitor hook or daemon is started;
+/// - `GIT_TERMINAL_PROMPT=0`, so Git never waits on a prompt.
+pub(crate) fn read_only_git() -> std::process::Command {
+    let mut cmd = std::process::Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(["--no-optional-locks", "-c", "core.fsmonitor=false"]);
+    cmd
+}
+
+thread_local! {
+    static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static WITHHELD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Print a scanner warning to stderr, or count it without printing while a
+/// [`QuietScan`] is active on this thread.
+pub(crate) fn warn(args: std::fmt::Arguments<'_>) {
+    if QUIET.with(|q| q.get()) {
+        WITHHELD.with(|w| w.set(w.get() + 1));
+    } else {
+        eprintln!("{args}");
+    }
+}
+
+/// Scanner warnings, which can name files, nodes and domains. Routed through
+/// [`warn`] so the scan audit can keep them off stderr.
+macro_rules! scan_warn {
+    ($($arg:tt)*) => { $crate::scanner::warn(format_args!($($arg)*)) };
+}
+pub(crate) use scan_warn;
+
+/// While alive, scanner warnings on this thread are counted instead of
+/// printed, `tracing` events on this thread go to a subscriber that only
+/// counts them (so a caller's own subscriber never sees them), and a panic
+/// on this thread prints nothing: the process's panic hook is wrapped once so
+/// it skips threads that are quiet. Used by the scan audit so nothing it
+/// reads reaches stderr or a log unredacted.
+pub(crate) struct QuietScan {
+    was_quiet: bool,
+    withheld_before: usize,
+    _tracing: tracing::dispatcher::DefaultGuard,
+}
+
+/// A `tracing` subscriber that records nothing and counts each event as a
+/// withheld warning.
+struct WithholdEvents;
+
+impl tracing::Subscriber for WithholdEvents {
+    fn register_callsite(
+        &self,
+        _: &'static tracing::Metadata<'static>,
+    ) -> tracing::subscriber::Interest {
+        tracing::subscriber::Interest::always()
+    }
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+        Some(tracing::level_filters::LevelFilter::TRACE)
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, _: &tracing::Event<'_>) {
+        WITHHELD.with(|w| w.set(w.get() + 1));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+impl QuietScan {
+    pub(crate) fn new() -> Self {
+        static WRAP_HOOK: std::sync::Once = std::sync::Once::new();
+        WRAP_HOOK.call_once(|| {
+            let previous = std::panic::take_hook();
+            std::panic::set_hook(Box::new(move |info| {
+                if !QUIET.with(|q| q.get()) {
+                    previous(info);
+                }
+            }));
+        });
+        Self {
+            was_quiet: QUIET.with(|q| q.replace(true)),
+            withheld_before: WITHHELD.with(|w| w.get()),
+            _tracing: tracing::dispatcher::set_default(&tracing::Dispatch::new(WithholdEvents)),
+        }
+    }
+
+    /// Warnings withheld on this thread since this guard was made.
+    pub(crate) fn withheld(&self) -> usize {
+        WITHHELD.with(|w| w.get()) - self.withheld_before
+    }
+}
+
+impl Drop for QuietScan {
+    fn drop(&mut self) {
+        QUIET.with(|q| q.set(self.was_quiet));
+    }
 }
