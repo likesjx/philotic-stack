@@ -31,7 +31,11 @@ use tracing::{info, warn};
 
 /// Runner and action name of the one tool this runner serves.
 pub const TOOL: &str = "muninn.remember";
-pub const VERSION: u32 = 1;
+/// Descriptor version. The Hotel refuses a changed description under the
+/// same version, so any change to the published contract or its text needs a
+/// new version. v2: the description says the agent is recorded as an
+/// `agent:` tag, and callers may no longer write `agent:` or `via:` tags.
+pub const VERSION: u32 = 2;
 /// The OAuth scope the issuer grants for writes to the Memory resource.
 pub const REQUIRED_SCOPE: &str = "memory:remember";
 /// One answer for every Muninn failure.
