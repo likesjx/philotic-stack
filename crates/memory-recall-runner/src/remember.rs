@@ -1,7 +1,8 @@
 //! Memory remember runner: `muninn.remember` v1, one write tool.
 //!
 //! Stores one memory in one Muninn vault fixed in the runner's own config
-//! (the owner's personal vault). The caller gives only a title (`concept`),
+//! (the owner's personal vault), or, in self mode, in the calling agent's own
+//! vault (`self_agent-<agent>`) with that agent's own key. The caller gives only a title (`concept`),
 //! the text and a few tags: never the vault, the server, an id, confidence or
 //! metadata. The Hotel admits the caller and attaches the trust context; this
 //! runner reads only that, refuses anything but an OAuth resource call with
@@ -14,8 +15,8 @@
 //! Titles, text and subjects are never logged in clear.
 
 use crate::{
-    MAX_REPLY_BYTES, MUNINN_TIMEOUT, NOT_PERMITTED, RecallConfig, caller_with_scope, now_secs,
-    reference, valid_base_url, valid_vault,
+    Caller, MAX_REPLY_BYTES, MUNINN_TIMEOUT, NOT_PERMITTED, RecallConfig, caller_with_scope,
+    now_secs, reference, self_vault, valid_agent, valid_base_url, valid_vault,
 };
 use anyhow::{Result, ensure};
 use async_trait::async_trait;
@@ -50,6 +51,19 @@ const MAX_TAG: usize = 32;
 const MAX_TAGS_FIELD: usize = 300;
 /// Writes allowed in any rolling minute, across all callers.
 pub const WRITES_PER_MINUTE: usize = 20;
+
+/// The descriptor a self-mode runner publishes: the same contract, saving to
+/// the caller's own agent memory.
+pub fn remember_own_descriptor() -> RunnerToolDescriptor {
+    RunnerToolDescriptor {
+        description: "Save one memory to your own agent memory, which only you recall: a short \
+                      title (`concept`), the text (`content`) and up to 8 comma-separated tags \
+                      (`tags`). Use it for what you learn about your own work. Returns the new \
+                      memory's id."
+            .into(),
+        ..remember_descriptor()
+    }
+}
 
 pub fn remember_descriptor() -> RunnerToolDescriptor {
     RunnerToolDescriptor {
@@ -158,17 +172,20 @@ pub struct RememberProvider {
 }
 
 impl RememberProvider {
-    /// Writes go to the one fixed vault: a remember runner has no self mode.
+    /// Writes go to the one fixed vault or, in self mode, only to the calling
+    /// agent's own vault with its own key.
     pub fn new(config: RecallConfig) -> Result<Self> {
         ensure!(
             valid_base_url(&config.base_url),
             "Muninn URL must be loopback http"
         );
         ensure!(valid_vault(&config.vault), "invalid Muninn vault name");
-        ensure!(
-            config.agent_tokens.is_empty(),
-            "a remember runner writes one fixed vault"
-        );
+        for agent in config.agent_tokens.keys() {
+            ensure!(
+                valid_agent(agent) && valid_vault(&self_vault(agent)),
+                "invalid agent in agent vault map"
+            );
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(MUNINN_TIMEOUT)
@@ -204,12 +221,23 @@ impl RememberProvider {
         true
     }
 
-    async fn write(&self, body: &WriteRequest<'_>) -> Result<WriteResponse> {
+    /// The vault and key for this caller: in self mode only the caller's own
+    /// agent vault, otherwise the one fixed vault.
+    fn target(&self, caller: &Caller) -> Option<(String, &str)> {
+        if self.config.agent_tokens.is_empty() {
+            return Some((self.config.vault.clone(), self.config.token.as_str()));
+        }
+        let agent = caller.agent.as_deref()?;
+        let token = self.config.agent_tokens.get(agent)?;
+        Some((self_vault(agent), token.as_str()))
+    }
+
+    async fn write(&self, token: &str, body: &WriteRequest<'_>) -> Result<WriteResponse> {
         let url = format!("{}/api/engrams", self.config.base_url.trim_end_matches('/'));
         let mut response = self
             .client
             .post(url)
-            .bearer_auth(self.config.token.as_str())
+            .bearer_auth(token)
             .json(body)
             .send()
             .await?
@@ -241,14 +269,19 @@ impl RememberProvider {
         let now = (self.clock)();
         // Every write records the agent the Hotel admitted: a binding without
         // an agent roster cannot write.
-        let Some(caller) =
-            caller_with_scope(task.trust.as_ref(), now, REQUIRED_SCOPE).filter(|caller| {
-                caller.agent.is_some()
-                    && self
-                        .config
-                        .subjects
-                        .contains(&caller.subject_ref.to_ascii_lowercase())
-            })
+        let Some((caller, (vault, token))) =
+            caller_with_scope(task.trust.as_ref(), now, REQUIRED_SCOPE)
+                .filter(|caller| {
+                    caller.agent.is_some()
+                        && self
+                            .config
+                            .subjects
+                            .contains(&caller.subject_ref.to_ascii_lowercase())
+                })
+                .and_then(|caller| {
+                    let target = self.target(&caller)?;
+                    Some((caller.clone(), target))
+                })
         else {
             info!(event = "memory_remember", outcome = "not_permitted", %concept_ref);
             return Ok(json!({"error": NOT_PERMITTED}));
@@ -266,13 +299,13 @@ impl RememberProvider {
         let metadata = json!({"source": "memory-mcp", "client_id": caller.client_id,
             "agent": agent, "written_at": now});
         let body = WriteRequest {
-            vault: &self.config.vault,
+            vault: &vault,
             concept: &input.concept,
             content: &input.content,
             tags,
             metadata,
         };
-        match self.write(&body).await {
+        match self.write(token, &body).await {
             Ok(reply) => {
                 let duplicate = reply.hint.as_deref() == Some("duplicate_content");
                 info!(event = "memory_remember", outcome = "ok", duplicate, %concept_ref,
@@ -295,7 +328,11 @@ impl DatasourceProvider for RememberProvider {
     }
 
     fn tool_descriptors(&self) -> Vec<RunnerToolDescriptor> {
-        vec![remember_descriptor()]
+        if self.config.agent_tokens.is_empty() {
+            vec![remember_descriptor()]
+        } else {
+            vec![remember_own_descriptor()]
+        }
     }
 
     fn supports(&self, task: &DatasourceTask) -> bool {
