@@ -43,7 +43,7 @@ fn practice() -> Value {
 fn descriptor_is_a_write_tool_with_a_closed_contract() {
     let descriptor = remember_descriptor();
     assert!(!descriptor.read_only);
-    assert_eq!((descriptor.name.as_str(), descriptor.version), (TOOL, 1));
+    assert_eq!((descriptor.name.as_str(), descriptor.version), (TOOL, 2));
     assert!(descriptor.validate_arguments(&practice()).is_ok());
     for bad in [
         json!({"concept": "x"}),
