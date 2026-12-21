@@ -24,8 +24,7 @@ async fn main() -> Result<()> {
     tracing_subscriber::fmt::init();
 
     // `recall` (default) serves muninn.recall; `remember` serves only the
-    // write tool, to one fixed vault or, in self mode, to each agent's own
-    // vault, under its own role.
+    // write tool, from one fixed vault, under its own role.
     let remember = match std::env::var("PHILOTIC_MEMORY_RUNNER_MODE").as_deref() {
         Err(_) | Ok("recall") => false,
         Ok("remember") => true,

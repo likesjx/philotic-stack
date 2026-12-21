@@ -178,63 +178,14 @@ async fn a_duplicate_is_reported_and_failures_are_one_answer() {
 }
 
 #[test]
-fn a_remember_runner_refuses_off_host_muninn_and_bad_agents() {
-    assert!(RememberProvider::new(config("http://10.0.0.5:8475".into())).is_err());
-    let mut bad = config("http://127.0.0.1:8475".into());
-    bad.agent_tokens = [(
-        "Valentine".to_string(),
+fn a_remember_runner_refuses_self_mode_and_off_host_muninn() {
+    let mut self_mode = config("http://127.0.0.1:8475".into());
+    self_mode.agent_tokens = [(
+        "valentine".to_string(),
         zeroize::Zeroizing::new("k".to_string()),
     )]
     .into_iter()
     .collect();
-    assert!(RememberProvider::new(bad).is_err());
-}
-
-fn self_mode(base_url: String) -> RememberProvider {
-    let mut config = config(base_url);
-    config.vault = "self_agent".into();
-    config.token = zeroize::Zeroizing::new(String::new());
-    config.agent_tokens = [("valentine", "valentine-key"), ("nora", "nora-key")]
-        .into_iter()
-        .map(|(agent, key)| (agent.to_string(), zeroize::Zeroizing::new(key.to_string())))
-        .collect();
-    RememberProvider::new(config).unwrap().with_clock(clock)
-}
-
-#[tokio::test]
-async fn self_mode_writes_only_to_the_callers_own_vault_with_its_own_key() {
-    let (url, seen) = fake_muninn(200, json!({"id": "eng-2"})).await;
-    let runner = self_mode(url);
-    assert_eq!(runner.tool_descriptors(), vec![remember_own_descriptor()]);
-    let answer = runner
-        .answer(&call(Some(trust()), practice()))
-        .await
-        .unwrap();
-    assert_eq!(
-        answer,
-        json!({"id": "eng-2", "stored": true, "duplicate": false})
-    );
-    let mut nora = trust();
-    nora["agent"] = json!("nora");
-    runner.answer(&call(Some(nora), practice())).await.unwrap();
-    let seen = seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    assert_eq!(seen[0].1, "Bearer valentine-key");
-    assert_eq!(seen[0].2["vault"], "self_agent-valentine");
-    assert_eq!(seen[0].2["metadata"]["agent"], "valentine");
-    assert_eq!(seen[1].1, "Bearer nora-key");
-    assert_eq!(seen[1].2["vault"], "self_agent-nora");
-}
-
-#[tokio::test]
-async fn self_mode_refuses_an_agent_without_a_vault() {
-    let (url, seen) = fake_muninn(200, json!({"id": "eng-3"})).await;
-    let mut theo = trust();
-    theo["agent"] = json!("theo");
-    let answer = self_mode(url)
-        .answer(&call(Some(theo), practice()))
-        .await
-        .unwrap();
-    assert_eq!(answer, json!({"error": NOT_PERMITTED}));
-    assert!(seen.lock().unwrap().is_empty(), "Muninn was asked");
+    assert!(RememberProvider::new(self_mode).is_err());
+    assert!(RememberProvider::new(config("http://10.0.0.5:8475".into())).is_err());
 }
