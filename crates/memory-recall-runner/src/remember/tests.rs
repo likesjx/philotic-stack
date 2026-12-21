@@ -75,7 +75,10 @@ async fn an_allowed_caller_writes_once_to_the_fixed_vault_with_provenance() {
     assert_eq!(auth, "Bearer write-key");
     assert_eq!(body["vault"], "user_likesjx");
     assert_eq!(body["concept"], "Organ practice 2026-12-16");
-    assert_eq!(body["tags"], json!(["practice", "organ", SOURCE_TAG]));
+    assert_eq!(
+        body["tags"],
+        json!(["practice", "organ", SOURCE_TAG, "agent:valentine"])
+    );
     assert_eq!(
         body["metadata"],
         json!({"source": "memory-mcp", "client_id": CLIENT, "agent": "valentine",
@@ -118,6 +121,8 @@ async fn refused_callers_and_bad_arguments_never_reach_muninn() {
         json!({"concept": "c", "content": "c", "vault": "default"}),
         json!({"concept": "c", "content": "c", "tags": "Upper"}),
         json!({"concept": "c", "content": "c", "tags": SOURCE_TAG}),
+        json!({"concept": "c", "content": "c", "tags": "via:other"}),
+        json!({"concept": "c", "content": "c", "tags": "agent:nora"}),
         json!({"concept": "c", "content": "c", "tags": "a, a"}),
         json!({"concept": "c", "content": "c", "tags": "a,,b"}),
         json!({"concept": "c", "content": "c", "tags": "a,b,c,d,e,f,g,h,i"}),

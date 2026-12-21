@@ -40,6 +40,12 @@ pub const REMEMBER_UNAVAILABLE: &str = "remember_unavailable";
 pub const RATE_LIMITED: &str = "rate_limited";
 /// Tag added to every memory written through this runner.
 pub const SOURCE_TAG: &str = "via:memory-mcp";
+/// Prefix of the tag naming the agent the Hotel attested, added by the
+/// runner to every memory so recall shows who saved it. Several agents can
+/// share one vault; the tag is attribution, not a permission.
+pub const AGENT_TAG_PREFIX: &str = "agent:";
+/// Tag prefixes only the runner may write.
+const RESERVED_TAG_PREFIXES: [&str; 2] = ["via:", AGENT_TAG_PREFIX];
 
 const MAX_CONCEPT: usize = 200;
 const MAX_CONTENT: usize = 4000;
@@ -56,9 +62,10 @@ pub fn remember_descriptor() -> RunnerToolDescriptor {
         name: TOOL.into(),
         version: VERSION,
         read_only: false,
-        description: "Save one memory to your personal memory: a short title (`concept`), the \
-                      text (`content`) and up to 8 comma-separated tags (`tags`). Use it when you are asked to remember or \
-                      log something, such as a practice session. Returns the new memory's id."
+        description: "Save one memory: a short title (`concept`), the text (`content`) and up to 8 \
+                      comma-separated tags (`tags`). Your agent name is recorded with it as an \
+                      `agent:` tag. Use it when you are asked to remember or log something, such as \
+                      a practice session. Returns the new memory's id."
             .into(),
         input_schema: json!({
             "type": "object",
@@ -95,7 +102,9 @@ fn valid_tag(tag: &str) -> bool {
         && tag.bytes().all(|b| {
             b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b':' | b'.')
         })
-        && tag != SOURCE_TAG
+        && !RESERVED_TAG_PREFIXES
+            .iter()
+            .any(|prefix| tag.starts_with(prefix))
 }
 
 fn parse_input(parameters: &Value) -> Result<Memory> {
@@ -262,6 +271,8 @@ impl RememberProvider {
         }
         let mut tags: Vec<&str> = input.tags.iter().map(String::as_str).collect();
         tags.push(SOURCE_TAG);
+        let agent_tag = format!("{AGENT_TAG_PREFIX}{agent}");
+        tags.push(&agent_tag);
         // Provenance the runner, not the caller, writes.
         let metadata = json!({"source": "memory-mcp", "client_id": caller.client_id,
             "agent": agent, "written_at": now});
