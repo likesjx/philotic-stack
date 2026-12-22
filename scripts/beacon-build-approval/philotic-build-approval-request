@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# philotic-build-approval-request — print the link Jared taps on his iPhone
+# to approve one uploaded build. Run on Beacon by the deploy login; needs no
+# sudo. The link is untrusted transport: the phone signs what it shows, and
+# philotic-verify-build-approval re-checks the real file's hash and size.
+#
+# Usage: philotic-build-approval-request NAME [UPLOADER]
+#   NAME      a file in /opt/philotic/releases/incoming
+#   UPLOADER  who uploaded it (default: the current login)
+set -euo pipefail
+
+INCOMING=${PHILOTIC_INCOMING:-/opt/philotic/releases/incoming}
+HOST_FILE=${PHILOTIC_APPROVAL_HOST_FILE:-/etc/philotic/approval-host}
+ident='^[A-Za-z0-9._-]{1,128}$'
+
+[[ $# -ge 1 && $# -le 2 ]] || { echo "usage: $0 NAME [UPLOADER]" >&2; exit 2; }
+name=$1 uploader=${2:-$(id -un)}
+[[ $name =~ $ident && $uploader =~ $ident ]] || { echo "bad name or uploader" >&2; exit 2; }
+file=$INCOMING/$name
+[[ -f $file && ! -L $file ]] || { echo "no such build: $file" >&2; exit 2; }
+host=$(tr -d '[:space:]' < "$HOST_FILE")
+[[ $host =~ $ident ]] || { echo "approval host not configured" >&2; exit 2; }
+
+sha=$(sha256sum -- "$file" | awk '{print $1}')
+size=$(stat -c %s -- "$file")
+nonce=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+
+echo "com.philotic.apple.ios://approve-build?v=1&host=$host&name=$name&sha256=$sha&size=$size&uploader=$uploader&nonce=$nonce"
