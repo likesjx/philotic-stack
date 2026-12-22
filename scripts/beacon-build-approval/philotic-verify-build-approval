@@ -1,0 +1,122 @@
+#!/usr/bin/env bash
+# philotic-verify-build-approval — check a phone-signed (or SSH-key-signed)
+# approval for one Beacon build. Meant to be installed root-owned at
+# /usr/local/sbin/philotic-verify-build-approval and called by
+# philotic-install-build; it is not itself in any sudo rule.
+#
+# Usage: philotic-verify-build-approval NAME BUILD_FILE APPROVAL_FILE
+#
+# APPROVAL_FILE is the block the Philotic iPhone app copies after Face ID:
+#   -----BEGIN PHILOTIC BUILD APPROVAL-----
+#   philotic-build-approval/v1
+#   host=... name=... sha256=... size=... uploader=... nonce=... issued=... expires=...
+#   -----BEGIN SSH SIGNATURE-----
+#   ...
+#   -----END SSH SIGNATURE-----
+#   -----END PHILOTIC BUILD APPROVAL-----
+# (one key=value per line). Exit 0 only when every check passes; the nonce is
+# then recorded so the same approval can never be used again.
+#
+# Design: https://claude.ai/artifact/P8aq71tuzxuyjYLmVVYvpr
+set -euo pipefail
+umask 077
+
+SIGNERS=/etc/philotic/allowed-build-signers
+HOST_FILE=/etc/philotic/approval-host
+NONCES=/var/lib/philotic/build-approval-nonces
+PRINCIPAL=beacon-build-approver
+NAMESPACE=philotic-build
+MAX_WINDOW=900   # longest issued..expires span accepted, seconds
+MAX_SKEW=120     # how far in Beacon's future `issued` may be, seconds
+NOW=$(date +%s)
+
+# Test-only overrides. Never honoured for root, so the installer path
+# (root, under sudo's env_reset) always uses the fixed paths above.
+if [[ ${EUID} -ne 0 && ${PHILOTIC_APPROVAL_TEST:-} == 1 ]]; then
+  SIGNERS=${PHILOTIC_APPROVAL_SIGNERS:-$SIGNERS}
+  HOST_FILE=${PHILOTIC_APPROVAL_HOST_FILE:-$HOST_FILE}
+  NONCES=${PHILOTIC_APPROVAL_NONCES:-$NONCES}
+  NOW=${PHILOTIC_APPROVAL_NOW:-$NOW}
+fi
+
+fail() { echo "build approval refused: $*" >&2; exit 1; }
+
+[[ $# -eq 3 ]] || fail "usage: $0 NAME BUILD_FILE APPROVAL_FILE"
+want_name=$1 build=$2 approval=$3
+
+ident='^[A-Za-z0-9._-]{1,128}$'
+[[ $want_name =~ $ident ]] || fail "bad build name"
+[[ -f $build && ! -L $build ]] || fail "build file missing"
+[[ -f $approval && ! -L $approval ]] || fail "approval file missing"
+[[ -s $SIGNERS ]] || fail "no approver keys enrolled"
+[[ -s $HOST_FILE ]] || fail "approval host not configured"
+want_host=$(tr -d '[:space:]' < "$HOST_FILE")
+[[ $want_host =~ $ident ]] || fail "bad approval host config"
+
+work=$(mktemp -d)
+trap 'rm -rf -- "$work"' EXIT
+
+# Normalize: drop CR and surrounding blanks, then split the block.
+tr -d '\r' < "$approval" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' > "$work/all"
+awk -v p="$work/payload" -v s="$work/sig" '
+  $0 == "-----BEGIN PHILOTIC BUILD APPROVAL-----" { if (st != 0) bad=1; st=1; next }
+  $0 == "-----BEGIN SSH SIGNATURE-----"           { if (st != 1) bad=1; st=2; print > s; next }
+  $0 == "-----END SSH SIGNATURE-----"             { if (st != 2) bad=1; st=3; print > s; next }
+  $0 == "-----END PHILOTIC BUILD APPROVAL-----"   { if (st != 3) bad=1; st=4; next }
+  $0 == "" { next }
+  st == 1 { print > p; next }
+  st == 2 { print > s; next }
+  { bad=1 }
+  END { exit (bad || st != 4) }
+' "$work/all" || fail "approval block is malformed"
+
+# Strict nine-line payload, fixed order.
+mapfile -t L < "$work/payload"
+[[ ${#L[@]} -eq 9 ]] || fail "approval must have 9 lines"
+[[ ${L[0]} == "philotic-build-approval/v1" ]] || fail "unknown approval version"
+keys=(host name sha256 size uploader nonce issued expires)
+declare -A F
+for i in "${!keys[@]}"; do
+  k=${keys[$i]} line=${L[$((i + 1))]}
+  [[ $line == "$k="* ]] || fail "line $((i + 2)) must be $k="
+  F[$k]=${line#"$k="}
+done
+[[ ${F[host]} =~ $ident && ${F[name]} =~ $ident && ${F[uploader]} =~ $ident ]] || fail "bad characters"
+[[ ${F[sha256]} =~ ^[0-9a-f]{64}$ ]] || fail "bad sha256"
+[[ ${F[nonce]} =~ ^[0-9a-f]{32}$ ]] || fail "bad nonce"
+for k in size issued expires; do [[ ${F[$k]} =~ ^[0-9]{1,15}$ ]] || fail "bad $k"; done
+
+[[ ${F[host]} == "$want_host" ]] || fail "approval is for host ${F[host]}, not $want_host"
+[[ ${F[name]} == "$want_name" ]] || fail "approval is for ${F[name]}, not $want_name"
+
+# Signature over the exact payload bytes (each line LF-terminated).
+ssh-keygen -Y verify -f "$SIGNERS" -I "$PRINCIPAL" -n "$NAMESPACE" \
+  -s "$work/sig" < "$work/payload" > "$work/verify.out" 2>&1 \
+  || fail "signature does not verify against an enrolled approver key"
+
+# The file Beacon actually holds.
+got_sha=$(sha256sum -- "$build" | awk '{print $1}')
+got_size=$(stat -c %s -- "$build")
+[[ $got_sha == "${F[sha256]}" ]] || fail "build hash does not match the approval"
+[[ $got_size == "${F[size]}" ]] || fail "build size does not match the approval"
+
+# Time window.
+issued=$((10#${F[issued]})) expires=$((10#${F[expires]}))
+(( expires > issued )) || fail "expiry is not after issue time"
+(( expires - issued <= MAX_WINDOW )) || fail "approval window is longer than ${MAX_WINDOW}s"
+(( issued <= NOW + MAX_SKEW )) || fail "approval was issued in the future"
+(( NOW <= expires )) || fail "approval expired"
+
+# Burn the nonce under a lock. Lines: "<nonce> <expires>".
+mkdir -p -- "$(dirname -- "$NONCES")"
+touch -- "$NONCES"
+exec 9>>"$NONCES.lock"
+flock -x 9
+if awk -v n="${F[nonce]}" '$1 == n { found=1 } END { exit !found }' "$NONCES"; then
+  fail "approval was already used"
+fi
+awk -v cutoff=$((NOW - 86400)) '$2 + 0 >= cutoff' "$NONCES" > "$work/nonces"
+printf '%s %s\n' "${F[nonce]}" "$expires" >> "$work/nonces"
+cat "$work/nonces" > "$NONCES.new" && mv -f -- "$NONCES.new" "$NONCES"
+
+echo "build approval ok: ${F[name]} ${F[sha256]} uploader=${F[uploader]} $(head -n1 "$work/verify.out")"

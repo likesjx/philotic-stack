@@ -2,7 +2,7 @@ import AppIntents
 
 struct OpenTodayIntent: AppIntent {
     static let title: LocalizedStringResource = "Open Philotic Today"
-    static let description = IntentDescription("Open your dashboard without requesting Apple permissions or sharing data.")
+    static let description = IntentDescription("Open your dashboard without requesting permissions or sharing data.")
     static let openAppWhenRun = true
     @MainActor func perform() async throws -> some IntentResult {
         CompanionRouter.shared.open(.today)

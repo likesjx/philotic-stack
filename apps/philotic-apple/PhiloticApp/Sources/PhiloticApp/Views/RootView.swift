@@ -1,3 +1,4 @@
+import PhiloticKit
 import SwiftUI
 
 struct RootView: View {
@@ -6,6 +7,7 @@ struct RootView: View {
     @State private var health = HealthKitCaptureService()
     @State private var location = LocationCaptureService()
     @State private var agentColumn: NavigationSplitViewColumn = .sidebar
+    @State private var buildApproval: BuildApprovalRequest?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -49,6 +51,16 @@ struct RootView: View {
                 #if os(macOS)
                 .frame(minWidth: 480, idealWidth: 560, minHeight: 520)
                 #endif
+        }
+        .sheet(item: $buildApproval) { request in
+            NavigationStack { BuildApprovalView(request: request) }
+        }
+        .onOpenURL { url in
+            // Approval links: com.philotic.apple.ios://approve-build?...
+            // Anything that doesn't parse strictly is ignored.
+            guard let request = BuildApprovalRequest(url: url) else { return }
+            router.sheet = nil
+            buildApproval = request
         }
         .task {
             await session.loadConversations()

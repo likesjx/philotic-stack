@@ -68,6 +68,10 @@ targets:
             "100.64.212.8":
               NSExceptionAllowsInsecureHTTPLoads: true
         NSLocalNetworkUsageDescription: "Connect to your configured Philotic server on your private network."
+        # In the explicit plist (not an INFOPLIST_KEY_ setting) so every
+        # signing lane, including the no-HealthKit TestFlight lane with its
+        # own plist, carries it. Without it, Face ID signing crashes.
+        NSFaceIDUsageDescription: "Face ID confirms each server build you approve. Nothing is signed without it."
     sources:
       - path: Sources/PhiloticApp
       - path: Resources/Assets.xcassets

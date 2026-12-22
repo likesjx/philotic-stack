@@ -16,5 +16,12 @@ final class ConnectionPackagingTests: XCTestCase {
         XCTAssertNil(domains["100.64.212.8"]?["NSIncludesSubdomains"])
         XCTAssertNotNil(Bundle.main.object(forInfoDictionaryKey: "NSLocalNetworkUsageDescription"))
     }
+
+    func testInstalledAppDeclaresFaceIDUseForBuildApprovals() {
+        // Signing with the approver key prompts for Face ID; without this
+        // key in the built app's Info.plist iOS terminates the app.
+        let reason = Bundle.main.object(forInfoDictionaryKey: "NSFaceIDUsageDescription") as? String
+        XCTAssertFalse(reason?.isEmpty ?? true)
+    }
 }
 #endif
