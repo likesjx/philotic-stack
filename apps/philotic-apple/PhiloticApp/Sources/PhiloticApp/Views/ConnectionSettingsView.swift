@@ -74,6 +74,10 @@ struct ConnectionSettingsView: View {
                 .disabled(inviteCode.isEmpty || session.settings.anchorURL == nil || isEnrolling)
             }
 
+            #if os(iOS)
+            ApproverKeySection()
+            #endif
+
             if let error = session.lastError {
                 Section {
                     Text(error)
