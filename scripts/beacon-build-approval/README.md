@@ -70,3 +70,31 @@ Needs OpenSSH 8.2 or later, python3 with `cryptography`, `flock` and
    `/root/beacon-deploy-setup-20261221/`.
 
 Revoke a phone by deleting its line from the signers file.
+
+## Through the IntelliGraph runner (`crates/ig-runner`)
+
+When the Beacon Hotel and `ig-runner` run, the phone can list and approve
+builds without a chat link. The runner serves two tools under scope
+`ig:build.approve`, only for callers in a root-managed allowlist:
+
+- `ig.build.pending.list`: builds in the incoming folder, with the sha256 and
+  size the runner computed and a one-time nonce per build.
+- `ig.build.approval.submit`: the approval block. The runner runs the same
+  checks as the verifier (except burning the nonce), records it, and writes
+  `incoming/NAME.approval`. It never installs; the root installer checks the
+  file again.
+
+Opt-in environment for the runner (all required once the first is set):
+
+| Variable | Example |
+| --- | --- |
+| `PHILOTIC_IG_BUILD_INCOMING` | `/opt/philotic/releases/incoming` |
+| `PHILOTIC_IG_BUILD_HOST_FILE` | `/etc/philotic/approval-host` |
+| `PHILOTIC_IG_BUILD_SIGNERS` | `/etc/philotic/allowed-build-signers` |
+| `PHILOTIC_IG_BUILD_APPROVERS` | `/etc/philotic/build-approvers.json` (root-owned, `{"approvers":[{"subject_ref":…,"client_id":…}]}`) |
+| `PHILOTIC_IG_BUILD_DB` | a runner-owned path, e.g. `/var/lib/philotic-ig/build-approvals.db` |
+| `PHILOTIC_IG_SSH_KEYGEN` | optional, default `/usr/bin/ssh-keygen` |
+
+The runner's user needs read on the signers file and the incoming folder, and
+write on the incoming folder for `NAME.approval` (a group shared with deploy).
+Each of these is a Beacon change and waits for Jared's yes.

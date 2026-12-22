@@ -1,6 +1,6 @@
 //! IntelliGraph runner guest: `ig.task.read` v2.
 //!
-//! Serves exactly one read-only tool against an IntelliGraph SQLite store and
+//! Serves one read-only task tool against an IntelliGraph SQLite store and
 //! answers with the contract shape `{id, revision, status}`
 //! (docs/architecture/IG_TASK_READ_MEMBRANE_CONTRACT.md).
 //!
@@ -19,6 +19,11 @@
 //! `revision` is a count of recorded changes to the task (1 plus the
 //! mutations that target it). It is shown only as that count: it does not
 //! prove the answer is fresh, and a read does not have to supply it.
+//!
+//! When the operator configures it, the runner also serves Beacon build
+//! approvals (`ig.build.pending.list`, `ig.build.approval.submit`); see
+//! [`build_approval`]. They use their own scope and allowlist and never touch
+//! the graph store.
 
 use anyhow::{Context, Result};
 use async_trait::async_trait;
@@ -44,6 +49,8 @@ pub const REQUIRED_SCOPE: &str = "ig:task.read";
 pub const NOT_READABLE: &str = "not_readable";
 pub const REVISION_CONFLICT: &str = "revision_conflict";
 const MAX_TASK_REF: usize = 200;
+
+pub mod build_approval;
 
 pub fn task_read_descriptor() -> RunnerToolDescriptor {
     RunnerToolDescriptor {
@@ -99,9 +106,14 @@ pub struct Caller {
 /// Accept only a Hotel-built OAuth resource trust context for this tool's
 /// scope that has not expired.
 pub fn caller_from_trust(trust: Option<&Value>, now: u64) -> Option<Caller> {
+    caller_from_trust_for(trust, REQUIRED_SCOPE, now)
+}
+
+/// Same check for another of this runner's scopes.
+pub fn caller_from_trust_for(trust: Option<&Value>, scope: &str, now: u64) -> Option<Caller> {
     let trust = trust?.as_object()?;
     if trust.get("scheme")?.as_str()? != "oauth_resource"
-        || trust.get("scope")?.as_str()? != REQUIRED_SCOPE
+        || trust.get("scope")?.as_str()? != scope
         || trust.get("expires_at")?.as_u64()? <= now
     {
         return None;
@@ -209,11 +221,11 @@ impl GraphStore {
 }
 
 /// Opaque ref for telemetry: never log a task ref or subject in clear.
-fn reference(value: &str) -> String {
+pub(crate) fn reference(value: &str) -> String {
     blake3::hash(value.as_bytes()).to_hex()[..32].to_owned()
 }
 
-fn now_secs() -> u64 {
+pub(crate) fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
