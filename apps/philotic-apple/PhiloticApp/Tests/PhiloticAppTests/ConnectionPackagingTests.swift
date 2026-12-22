@@ -23,5 +23,11 @@ final class ConnectionPackagingTests: XCTestCase {
         let reason = Bundle.main.object(forInfoDictionaryKey: "NSFaceIDUsageDescription") as? String
         XCTAssertFalse(reason?.isEmpty ?? true)
     }
+
+    func testInstalledAppDeclaresOnlyExemptEncryption() {
+        // Without this key App Store Connect holds every build at
+        // "Missing Compliance" until someone answers by hand.
+        XCTAssertEqual(Bundle.main.object(forInfoDictionaryKey: "ITSAppUsesNonExemptEncryption") as? Bool, false)
+    }
 }
 #endif

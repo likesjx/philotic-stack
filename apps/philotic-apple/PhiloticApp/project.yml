@@ -72,6 +72,11 @@ targets:
         # signing lane, including the no-HealthKit TestFlight lane with its
         # own plist, carries it. Without it, Face ID signing crashes.
         NSFaceIDUsageDescription: "Face ID confirms each server build you approve. Nothing is signed without it."
+        # Export compliance: the app uses only the encryption built into
+        # Apple's OS (HTTPS, CryptoKit, Security) and ships no encryption code
+        # of its own. Declared here so App Store Connect stops holding each
+        # TestFlight build at "Missing Compliance". Owner's answer, Dec 22.
+        ITSAppUsesNonExemptEncryption: false
     sources:
       - path: Sources/PhiloticApp
       - path: Resources/Assets.xcassets
