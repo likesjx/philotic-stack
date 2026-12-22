@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 pub mod adapter;
 pub mod agent;
 pub mod agent_graph_storage;
+pub mod agent_vault;
 pub mod attention_steward;
 #[cfg(unix)]
 pub mod authority_fence;
