@@ -1257,7 +1257,7 @@ fn ig_tool() -> McpToolSpec {
             target: McpRouteTarget::RunnerTool {
                 runner_id: "ig-fixture".into(),
                 tool_name: "ig.task.read".into(),
-                version: 2,
+                version: 3,
             },
             mappings: vec![],
         },
@@ -1295,10 +1295,10 @@ fn spawn_stub_hotel(
                     let reply = match &request {
                         IpcRequest::GetRunnerTool { oauth_token, .. } => {
                             let bearer = oauth_token.as_ref().map(|t| t.expose());
-                            // "good-v1" is a runner still advertising the old
-                            // descriptor version.
-                            if matches!(bearer, Some("good") | Some("good-v1")) {
-                                let version = if bearer == Some("good-v1") { 1 } else { 2 };
+                            // "good-v2" is a runner still advertising the older
+                            // descriptor version, from the SQLite store.
+                            if matches!(bearer, Some("good") | Some("good-v2")) {
+                                let version = if bearer == Some("good-v2") { 2 } else { 3 };
                                 IpcResponse::success(
                                     "runner_tool",
                                     Some(json!({"name":"ig.task.read","version":version,
@@ -1397,6 +1397,8 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
         // The runner's datasource envelope, with keys the projection drops.
         DispatchOutcome::Ok(
             json!({"status":"success","data":{"id":"task:x","revision":1,"status":"open",
+                "provenance":{"store":"beacon","graph_id":"g","namespace":"n",
+                    "authority_revision":1},
                 "owner":"priti","properties":{"x":1}}})
             .to_string(),
         )
@@ -1416,8 +1418,10 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
     assert!(body["result"]["isError"].is_null(), "{body}");
     assert_eq!(
         body["result"]["structuredContent"],
-        json!({"id":"task:x","revision":1,"status":"open"}),
-        "exact v2 projection, never passthrough"
+        json!({"id":"task:x","revision":1,"status":"open",
+            "provenance":{"store":"beacon","graph_id":"g","namespace":"n",
+                "authority_revision":1}}),
+        "exact v3 projection, never passthrough"
     );
 }
 
@@ -1434,7 +1438,7 @@ async fn ig_task_read_is_served_only_at_the_projected_version() {
             "tools/call",
             json!({"name":"ig.task.read","arguments":{"task_ref":"task:x"}}),
         ),
-        Some("Bearer good-v1"),
+        Some("Bearer good-v2"),
         false,
     )
     .await;

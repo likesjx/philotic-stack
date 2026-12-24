@@ -1,16 +1,21 @@
-//! `ig.task.read` v2 projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
+//! `ig.task.read` v3 projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
 //!
 //! The runner's answer never reaches the client as is. It is projected to the
-//! exact v2 shape, or to one of three fixed answers:
+//! exact v3 shape, or to one of three fixed answers:
 //!
-//! - `{id, revision, status}` → a result whose `structuredContent` and single
-//!   text item are that object and nothing else;
+//! - `{id, revision, status, provenance}` → a result whose `structuredContent`
+//!   and single text item are that object and nothing else. `provenance` is
+//!   exactly `{store, graph_id, namespace, authority_revision}`;
 //! - `revision_conflict` → a result with `isError: true` and
-//!   `structuredContent {error, current_revision}`;
+//!   `structuredContent {error, current_revision, provenance}`;
 //! - `not_readable` (no grant, no such task, caller refused) → JSON-RPC
 //!   `PERMISSION_DENIED` "task not readable";
 //! - anything else, including a runner failure → JSON-RPC `DISPATCH_ERROR`
 //!   with a fixed message, so no runner text leaks.
+//!
+//! An answer that does not name the Beacon store is a failure. Only v3 is
+//! projected, so a runner on the older SQLite store (v2) cannot be served
+//! through a Membrane at all.
 //!
 //! `mcp_call_result_passthrough` is never applied to this tool.
 
@@ -20,10 +25,12 @@ use serde_json::{Map, Value, json};
 use tracing::info;
 
 pub(crate) const TOOL: &str = "ig.task.read";
-pub(crate) const VERSION: u32 = 2;
+pub(crate) const VERSION: u32 = 3;
 pub(crate) const NOT_READABLE: &str = "task not readable";
 const READ_FAILED: &str = "task read failed";
-const SHAPE: [&str; 3] = ["id", "revision", "status"];
+const SHAPE: [&str; 4] = ["id", "revision", "status", "provenance"];
+/// The one store this tool answers from.
+const STORE: &str = "beacon";
 
 fn tool_result(structured: Value, is_error: bool) -> Value {
     let mut result = json!({
@@ -40,7 +47,19 @@ fn positive(value: Option<&Value>) -> Option<u64> {
     value.and_then(Value::as_u64).filter(|n| *n >= 1)
 }
 
-/// Project one terminal runner outcome for `ig.task.read` v2.
+/// The four provenance fields and nothing else, or nothing at all.
+fn provenance(answer: &Map<String, Value>) -> Option<Value> {
+    let given = answer.get("provenance")?;
+    let name = |key: &str| given[key].as_str().filter(|value| !value.is_empty());
+    Some(json!({
+        "store": name("store").filter(|store| *store == STORE)?,
+        "graph_id": name("graph_id")?,
+        "namespace": name("namespace")?,
+        "authority_revision": positive(given.get("authority_revision"))?,
+    }))
+}
+
+/// Project one terminal runner outcome for `ig.task.read` v3.
 pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
     let failed = |id: Value, why: &str| {
         info!(event = "ig_task_read_projection", outcome = why);
@@ -68,7 +87,9 @@ pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
             return JsonRpcResponse::err(id, error_code::PERMISSION_DENIED, NOT_READABLE);
         }
         Some("revision_conflict") => {
-            let Some(current) = positive(answer.get("current_revision")) else {
+            let (Some(current), Some(provenance)) =
+                (positive(answer.get("current_revision")), provenance(answer))
+            else {
                 return failed(id, "malformed_conflict");
             };
             info!(
@@ -78,7 +99,8 @@ pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
             return JsonRpcResponse::ok(
                 id,
                 tool_result(
-                    json!({"error": "revision_conflict", "current_revision": current}),
+                    json!({"error": "revision_conflict", "current_revision": current,
+                        "provenance": provenance}),
                     true,
                 ),
             );
@@ -87,10 +109,11 @@ pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
         None => {}
     }
 
-    let (Some(task_id), Some(revision), Some(status)) = (
+    let (Some(task_id), Some(revision), Some(status), Some(provenance)) = (
         answer.get("id").and_then(Value::as_str),
         positive(answer.get("revision")),
         answer.get("status").and_then(Value::as_str),
+        provenance(answer),
     ) else {
         return failed(id, "malformed_answer");
     };
@@ -98,6 +121,7 @@ pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
     projected.insert("id".into(), json!(task_id));
     projected.insert("revision".into(), json!(revision));
     projected.insert("status".into(), json!(status));
+    projected.insert("provenance".into(), provenance);
     let dropped = answer
         .keys()
         .filter(|k| !SHAPE.contains(&k.as_str()))
@@ -122,14 +146,23 @@ mod tests {
         serde_json::to_value(resp).unwrap()
     }
 
+    fn from_beacon() -> Value {
+        json!({"store": "beacon", "graph_id": "g", "namespace": "n", "authority_revision": 2})
+    }
+
     #[test]
-    fn answer_is_exactly_id_revision_status() {
+    fn answer_is_exactly_id_revision_status_and_provenance() {
+        let mut provenance = from_beacon();
+        provenance["host"] = json!("leak");
         let resp = body(project(
             json!(1),
-            ok(json!({"id": "task:a", "revision": 3, "status": "open",
-                "title": "t", "owner": "o", "properties": {"x": 1}})),
+            ok(
+                json!({"id": "task:a", "revision": 3, "status": "open", "provenance": provenance,
+                "title": "t", "owner": "o", "properties": {"x": 1}}),
+            ),
         ));
-        let want = json!({"id": "task:a", "revision": 3, "status": "open"});
+        let want = json!({"id": "task:a", "revision": 3, "status": "open",
+            "provenance": from_beacon()});
         assert_eq!(resp["result"]["structuredContent"], want);
         assert_eq!(resp["result"]["content"].as_array().unwrap().len(), 1);
         let text: Value =
@@ -143,12 +176,16 @@ mod tests {
     fn revision_conflict_is_a_business_result() {
         let resp = body(project(
             json!(1),
-            ok(json!({"error": "revision_conflict", "current_revision": 4, "leak": 1})),
+            ok(
+                json!({"error": "revision_conflict", "current_revision": 4, "leak": 1,
+                "provenance": from_beacon()}),
+            ),
         ));
         assert_eq!(resp["result"]["isError"], true);
         assert_eq!(
             resp["result"]["structuredContent"],
-            json!({"error": "revision_conflict", "current_revision": 4})
+            json!({"error": "revision_conflict", "current_revision": 4,
+                "provenance": from_beacon()})
         );
         assert!(resp.get("error").is_none());
     }
@@ -162,6 +199,32 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_that_does_not_name_its_store_is_never_shown() {
+        let edits: [fn(&mut Value); 7] = [
+            |p| *p = Value::Null,
+            |p| p["store"] = json!("pro"),
+            |p| p["store"] = Value::Null,
+            |p| p["graph_id"] = json!(""),
+            |p| p["namespace"] = json!(7),
+            |p| p["authority_revision"] = json!(0),
+            |p| p["authority_revision"] = json!("2"),
+        ];
+        for edit in edits {
+            let mut provenance = from_beacon();
+            edit(&mut provenance);
+            for mut answer in [
+                json!({"id": "task:a", "revision": 3, "status": "open"}),
+                json!({"error": "revision_conflict", "current_revision": 4}),
+            ] {
+                answer["provenance"] = provenance.clone();
+                let resp = body(project(json!(1), ok(answer)));
+                assert_eq!(resp["error"]["code"], error_code::DISPATCH_ERROR, "{resp}");
+                assert!(resp.get("result").is_none());
+            }
+        }
+    }
+
+    #[test]
     fn everything_else_fails_closed_without_runner_text() {
         let cases = [
             DispatchOutcome::Err("provider failed: /secret/path missing".into()),
@@ -170,10 +233,13 @@ mod tests {
             DispatchOutcome::Ok(
                 json!({"content": [{"type": "text", "text": "raw"}], "isError": false}).to_string(),
             ),
-            ok(json!({"id": "task:a", "revision": 0, "status": "open"})),
-            ok(json!({"id": "task:a", "revision": "3", "status": "open"})),
-            ok(json!({"id": "task:a", "status": "open"})),
-            ok(json!({"error": "revision_conflict"})),
+            ok(json!({"id": "task:a", "revision": 0, "status": "open",
+                "provenance": from_beacon()})),
+            ok(json!({"id": "task:a", "revision": "3", "status": "open",
+                "provenance": from_beacon()})),
+            ok(json!({"id": "task:a", "status": "open", "provenance": from_beacon()})),
+            ok(json!({"id": "task:a", "revision": 3, "status": "open"})),
+            ok(json!({"error": "revision_conflict", "provenance": from_beacon()})),
             ok(json!({"error": "other"})),
             ok(json!(["task:a"])),
         ];

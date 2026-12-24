@@ -2,7 +2,7 @@
 name = "ig-runner"
 version = "0.1.0"
 edition = "2024"
-description = "IntelliGraph runner guest: ig.task.read v2 from a read-only graph store, plus opt-in Beacon build approvals"
+description = "IntelliGraph runner guest: ig.task.read from a read-only SQLite store or, through memgraph-runner, the Beacon Memgraph; plus opt-in Beacon build approvals"
 
 [lib]
 path = "src/lib.rs"
@@ -25,6 +25,7 @@ tempfile = "3"
 tokio = { version = "1.42", features = ["macros", "rt-multi-thread"] }
 tracing = "0.1"
 tracing-subscriber = "0.3"
+uuid = { version = "1", features = ["v4"] }
 
 
 # Clippy ratchet: this crate is warning-free and must stay that way.

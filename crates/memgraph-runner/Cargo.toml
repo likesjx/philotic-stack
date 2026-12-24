@@ -1,0 +1,32 @@
+[package]
+name = "memgraph-runner"
+version = "0.1.0"
+edition = "2024"
+description = "Store runner guest: answers the IntelliGraph runner's signed single-task reads from Memgraph"
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "memgraph-runner"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+blake3 = "1"
+datasource = { path = "../datasource" }
+neo4rs = { version = "0.9.0-rc.9" }
+serde_json = "1.0"
+tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "time"] }
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[dev-dependencies]
+ansible-mesh-core = { path = "../ansible-mesh-core" }
+philotic-client = { path = "../philotic-client" }
+tempfile = "3"
+
+# Clippy ratchet: this crate is warning-free and must stay that way.
+[lints]
+workspace = true

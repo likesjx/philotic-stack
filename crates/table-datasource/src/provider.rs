@@ -533,6 +533,7 @@ mod tests {
             parameters: params,
             identity: json!({}),
             trust: None,
+            turn_id: None,
         }
     }
 

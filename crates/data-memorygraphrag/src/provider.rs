@@ -1530,6 +1530,7 @@ impl LifeGraphProvider {
                 parameters: serde_json::to_value(&observation)?,
                 identity: task.identity.clone(),
                 trust: task.trust.clone(),
+                turn_id: task.turn_id.clone(),
             };
             let precomputed = precomputed_embeddings.get_mut(slot).and_then(Option::take);
             let item_result = match self
@@ -4512,6 +4513,7 @@ mod tests {
             parameters,
             identity: json!({}),
             trust: None,
+            turn_id: None,
         }
     }
 
@@ -4583,6 +4585,7 @@ mod tests {
             parameters,
             identity: json!({}),
             trust: None,
+            turn_id: None,
         };
 
         // Empty batch: invalid_request, no Memgraph connection attempted.
@@ -4670,6 +4673,7 @@ mod tests {
                 parameters,
                 identity: json!({}),
                 trust: None,
+                turn_id: None,
             })
             .await
             .expect("batch reports outcomes");
@@ -4724,6 +4728,7 @@ mod tests {
                 parameters,
                 identity: json!({}),
                 trust: None,
+                turn_id: None,
             })
             .await
             .expect("an all-invalid batch is a reported outcome, not an Err");

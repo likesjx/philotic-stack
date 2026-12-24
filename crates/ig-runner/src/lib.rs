@@ -1,4 +1,8 @@
-//! IntelliGraph runner guest: `ig.task.read` v2.
+//! IntelliGraph runner guest: `ig.task.read`.
+//!
+//! It runs in one of two modes, never both. [`tandem`] serves v3 from the
+//! Beacon Memgraph through a store runner. The rest of this page is v2, which
+//! reads a local SQLite store.
 //!
 //! Serves one read-only task tool against an IntelliGraph SQLite store and
 //! answers with the contract shape `{id, revision, status}`
@@ -51,6 +55,7 @@ pub const REVISION_CONFLICT: &str = "revision_conflict";
 const MAX_TASK_REF: usize = 200;
 
 pub mod build_approval;
+pub mod tandem;
 
 pub fn task_read_descriptor() -> RunnerToolDescriptor {
     RunnerToolDescriptor {
