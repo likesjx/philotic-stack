@@ -1257,7 +1257,7 @@ fn ig_tool() -> McpToolSpec {
             target: McpRouteTarget::RunnerTool {
                 runner_id: "ig-fixture".into(),
                 tool_name: "ig.task.read".into(),
-                version: 3,
+                version: 2,
             },
             mappings: vec![],
         },
@@ -1295,10 +1295,16 @@ fn spawn_stub_hotel(
                     let reply = match &request {
                         IpcRequest::GetRunnerTool { oauth_token, .. } => {
                             let bearer = oauth_token.as_ref().map(|t| t.expose());
-                            // "good-v2" is a runner still advertising the older
-                            // descriptor version, from the SQLite store.
-                            if matches!(bearer, Some("good") | Some("good-v2")) {
-                                let version = if bearer == Some("good-v2") { 2 } else { 3 };
+                            // "good-v1" is a runner still advertising the old
+                            // descriptor version, "good-v3" one on the Beacon
+                            // store.
+                            let version = match bearer {
+                                Some("good") => Some(2),
+                                Some("good-v1") => Some(1),
+                                Some("good-v3") => Some(3),
+                                _ => None,
+                            };
+                            if let Some(version) = version {
                                 IpcResponse::success(
                                     "runner_tool",
                                     Some(json!({"name":"ig.task.read","version":version,
@@ -1397,8 +1403,6 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
         // The runner's datasource envelope, with keys the projection drops.
         DispatchOutcome::Ok(
             json!({"status":"success","data":{"id":"task:x","revision":1,"status":"open",
-                "provenance":{"store":"beacon","graph_id":"g","namespace":"n",
-                    "authority_revision":1},
                 "owner":"priti","properties":{"x":1}}})
             .to_string(),
         )
@@ -1418,10 +1422,8 @@ async fn oauth_resource_call_forwards_the_bearer_only_to_the_hotel() {
     assert!(body["result"]["isError"].is_null(), "{body}");
     assert_eq!(
         body["result"]["structuredContent"],
-        json!({"id":"task:x","revision":1,"status":"open",
-            "provenance":{"store":"beacon","graph_id":"g","namespace":"n",
-                "authority_revision":1}}),
-        "exact v3 projection, never passthrough"
+        json!({"id":"task:x","revision":1,"status":"open"}),
+        "exact v2 projection, never passthrough"
     );
 }
 
@@ -1438,12 +1440,63 @@ async fn ig_task_read_is_served_only_at_the_projected_version() {
             "tools/call",
             json!({"name":"ig.task.read","arguments":{"task_ref":"task:x"}}),
         ),
-        Some("Bearer good-v2"),
+        Some("Bearer good-v1"),
         false,
     )
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["error"]["code"], error_code::TOOL_NOT_FOUND, "{body}");
+}
+
+/// The same tool, bound by the endpoint to the Beacon store's version.
+fn ig_tool_v3() -> McpToolSpec {
+    let mut tool = ig_tool();
+    if let McpInboundTransform::FieldMap {
+        target: McpRouteTarget::RunnerTool { version, .. },
+        ..
+    } = &mut tool.inbound_transform
+    {
+        *version = 3;
+    }
+    tool
+}
+
+#[tokio::test]
+async fn ig_task_read_v3_is_served_only_where_an_endpoint_binds_it() {
+    let answer = json!({"id":"task:x","revision":1,"status":"open",
+        "provenance":{"store":"beacon","graph_id":"g","namespace":"n","authority_revision":1}});
+    for (tool, bearer, served) in [
+        (ig_tool_v3(), "Bearer good-v3", true),
+        // Neither version stands in for the other.
+        (ig_tool_v3(), "Bearer good", false),
+        (ig_tool(), "Bearer good-v3", false),
+    ] {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let (socket, _) = spawn_stub_hotel(dir.path());
+        let mut h = ig_harness(socket);
+        h.set_endpoint(endpoint_with(vec![tool], None)).await;
+        let data = answer.clone();
+        h.spawn_stub(move |_| {
+            assert!(served, "must never be dispatched");
+            DispatchOutcome::Ok(json!({"status":"success","data":data}).to_string())
+        });
+        let (status, body) = call(
+            &h.state,
+            rpc(
+                "tools/call",
+                json!({"name":"ig.task.read","arguments":{"task_ref":"task:x"}}),
+            ),
+            Some(bearer),
+            false,
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        if served {
+            assert_eq!(body["result"]["structuredContent"], answer, "{body}");
+        } else {
+            assert_eq!(body["error"]["code"], error_code::TOOL_NOT_FOUND, "{body}");
+        }
+    }
 }
 
 #[tokio::test]

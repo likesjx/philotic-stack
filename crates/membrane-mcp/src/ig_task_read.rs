@@ -1,21 +1,23 @@
-//! `ig.task.read` v3 projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
+//! `ig.task.read` projection (IG_TASK_READ_MEMBRANE_CONTRACT.md §3, §6).
 //!
 //! The runner's answer never reaches the client as is. It is projected to the
-//! exact v3 shape, or to one of three fixed answers:
+//! exact shape of its version, or to one of three fixed answers:
 //!
-//! - `{id, revision, status, provenance}` → a result whose `structuredContent`
-//!   and single text item are that object and nothing else. `provenance` is
-//!   exactly `{store, graph_id, namespace, authority_revision}`;
+//! - v2, `{id, revision, status}` → a result whose `structuredContent` and
+//!   single text item are that object and nothing else;
+//! - v3, the same with `provenance`, which is exactly
+//!   `{store, graph_id, namespace, authority_revision}`;
 //! - `revision_conflict` → a result with `isError: true` and
-//!   `structuredContent {error, current_revision, provenance}`;
+//!   `structuredContent {error, current_revision}`, in v3 with `provenance`;
 //! - `not_readable` (no grant, no such task, caller refused) → JSON-RPC
 //!   `PERMISSION_DENIED` "task not readable";
 //! - anything else, including a runner failure → JSON-RPC `DISPATCH_ERROR`
 //!   with a fixed message, so no runner text leaks.
 //!
-//! An answer that does not name the Beacon store is a failure. Only v3 is
-//! projected, so a runner on the older SQLite store (v2) cannot be served
-//! through a Membrane at all.
+//! The version is the one the endpoint's own configuration binds. v2 is the
+//! SQLite store and works as it always has. v3 is the Beacon store, and serves
+//! nothing until an operator binds an endpoint to version 3. Neither stands in
+//! for the other: a v3 answer that does not name the Beacon store is a failure.
 //!
 //! `mcp_call_result_passthrough` is never applied to this tool.
 
@@ -25,10 +27,8 @@ use serde_json::{Map, Value, json};
 use tracing::info;
 
 pub(crate) const TOOL: &str = "ig.task.read";
-pub(crate) const VERSION: u32 = 3;
 pub(crate) const NOT_READABLE: &str = "task not readable";
 const READ_FAILED: &str = "task read failed";
-const SHAPE: [&str; 4] = ["id", "revision", "status", "provenance"];
 /// The one store this tool answers from.
 const STORE: &str = "beacon";
 
@@ -59,8 +59,16 @@ fn provenance(answer: &Map<String, Value>) -> Option<Value> {
     }))
 }
 
-/// Project one terminal runner outcome for `ig.task.read` v3.
-pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
+pub(crate) fn project_v2(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
+    project(id, outcome, false)
+}
+
+pub(crate) fn project_v3(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
+    project(id, outcome, true)
+}
+
+/// Project one terminal runner outcome. `with_provenance` is v3.
+fn project(id: Value, outcome: DispatchOutcome, with_provenance: bool) -> JsonRpcResponse {
     let failed = |id: Value, why: &str| {
         info!(event = "ig_task_read_projection", outcome = why);
         JsonRpcResponse::err(id, error_code::DISPATCH_ERROR, READ_FAILED)
@@ -87,33 +95,30 @@ pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
             return JsonRpcResponse::err(id, error_code::PERMISSION_DENIED, NOT_READABLE);
         }
         Some("revision_conflict") => {
-            let (Some(current), Some(provenance)) =
-                (positive(answer.get("current_revision")), provenance(answer))
-            else {
+            let Some(current) = positive(answer.get("current_revision")) else {
                 return failed(id, "malformed_conflict");
             };
+            let mut conflict = json!({"error": "revision_conflict", "current_revision": current});
+            if with_provenance {
+                let Some(provenance) = provenance(answer) else {
+                    return failed(id, "malformed_conflict");
+                };
+                conflict["provenance"] = provenance;
+            }
             info!(
                 event = "ig_task_read_projection",
                 outcome = "revision_conflict"
             );
-            return JsonRpcResponse::ok(
-                id,
-                tool_result(
-                    json!({"error": "revision_conflict", "current_revision": current,
-                        "provenance": provenance}),
-                    true,
-                ),
-            );
+            return JsonRpcResponse::ok(id, tool_result(conflict, true));
         }
         Some(_) => return failed(id, "unknown_error"),
         None => {}
     }
 
-    let (Some(task_id), Some(revision), Some(status), Some(provenance)) = (
+    let (Some(task_id), Some(revision), Some(status)) = (
         answer.get("id").and_then(Value::as_str),
         positive(answer.get("revision")),
         answer.get("status").and_then(Value::as_str),
-        provenance(answer),
     ) else {
         return failed(id, "malformed_answer");
     };
@@ -121,10 +126,15 @@ pub(crate) fn project(id: Value, outcome: DispatchOutcome) -> JsonRpcResponse {
     projected.insert("id".into(), json!(task_id));
     projected.insert("revision".into(), json!(revision));
     projected.insert("status".into(), json!(status));
-    projected.insert("provenance".into(), provenance);
+    if with_provenance {
+        let Some(provenance) = provenance(answer) else {
+            return failed(id, "malformed_answer");
+        };
+        projected.insert("provenance".into(), provenance);
+    }
     let dropped = answer
         .keys()
-        .filter(|k| !SHAPE.contains(&k.as_str()))
+        .filter(|key| !projected.contains_key(*key))
         .count();
     info!(
         event = "ig_task_read_projection",
@@ -150,11 +160,45 @@ mod tests {
         json!({"store": "beacon", "graph_id": "g", "namespace": "n", "authority_revision": 2})
     }
 
+    /// v2 is served exactly as before, and never shows a provenance.
+    #[test]
+    fn v2_keeps_its_own_shape() {
+        let answer = |extra: Value| {
+            let mut answer = json!({"id": "task:a", "revision": 3, "status": "open"});
+            answer["title"] = json!("t");
+            answer["provenance"] = extra;
+            body(project_v2(json!(1), ok(answer)))
+        };
+        for resp in [answer(Value::Null), answer(from_beacon())] {
+            let want = json!({"id": "task:a", "revision": 3, "status": "open"});
+            assert_eq!(resp["result"]["structuredContent"], want);
+            assert!(resp["result"].get("isError").is_none());
+        }
+        let resp = body(project_v2(
+            json!(1),
+            ok(json!({"error": "revision_conflict", "current_revision": 4, "leak": 1})),
+        ));
+        assert_eq!(
+            resp["result"]["structuredContent"],
+            json!({"error": "revision_conflict", "current_revision": 4})
+        );
+        let resp = body(project_v2(json!(1), ok(json!({"error": "not_readable"}))));
+        assert_eq!(resp["error"]["message"], NOT_READABLE);
+        for broken in [
+            json!({"id": "task:a", "status": "open"}),
+            json!({"error": "revision_conflict"}),
+            json!({"error": "other"}),
+        ] {
+            let resp = body(project_v2(json!(1), ok(broken)));
+            assert_eq!(resp["error"]["message"], READ_FAILED);
+        }
+    }
+
     #[test]
     fn answer_is_exactly_id_revision_status_and_provenance() {
         let mut provenance = from_beacon();
         provenance["host"] = json!("leak");
-        let resp = body(project(
+        let resp = body(project_v3(
             json!(1),
             ok(
                 json!({"id": "task:a", "revision": 3, "status": "open", "provenance": provenance,
@@ -174,7 +218,7 @@ mod tests {
 
     #[test]
     fn revision_conflict_is_a_business_result() {
-        let resp = body(project(
+        let resp = body(project_v3(
             json!(1),
             ok(
                 json!({"error": "revision_conflict", "current_revision": 4, "leak": 1,
@@ -192,7 +236,7 @@ mod tests {
 
     #[test]
     fn not_readable_is_one_permission_denied_message() {
-        let resp = body(project(json!(1), ok(json!({"error": "not_readable"}))));
+        let resp = body(project_v3(json!(1), ok(json!({"error": "not_readable"}))));
         assert_eq!(resp["error"]["code"], error_code::PERMISSION_DENIED);
         assert_eq!(resp["error"]["message"], NOT_READABLE);
         assert!(resp.get("result").is_none(), "error-only: {resp}");
@@ -217,7 +261,7 @@ mod tests {
                 json!({"error": "revision_conflict", "current_revision": 4}),
             ] {
                 answer["provenance"] = provenance.clone();
-                let resp = body(project(json!(1), ok(answer)));
+                let resp = body(project_v3(json!(1), ok(answer)));
                 assert_eq!(resp["error"]["code"], error_code::DISPATCH_ERROR, "{resp}");
                 assert!(resp.get("result").is_none());
             }
@@ -244,7 +288,7 @@ mod tests {
             ok(json!(["task:a"])),
         ];
         for outcome in cases {
-            let resp = body(project(json!(1), outcome));
+            let resp = body(project_v3(json!(1), outcome));
             assert_eq!(resp["error"]["code"], error_code::DISPATCH_ERROR, "{resp}");
             assert_eq!(resp["error"]["message"], READ_FAILED);
             assert!(resp.get("result").is_none());

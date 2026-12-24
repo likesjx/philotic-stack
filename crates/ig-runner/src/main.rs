@@ -1,8 +1,8 @@
 use anyhow::{Context, Result};
 use datasource::controller::DatasourceProvider;
 use datasource::runtime::{DatasourceGuestConfig, run_datasource_controller};
-use datasource::task_dao::{DAO_ROLE, DaoKey};
 use ig_runner::build_approval::{BuildApprovalConfig, BuildApprovalProvider};
+use ig_runner::tandem::grants::Grants;
 use ig_runner::tandem::{ControllerBinding, HotelTaskDao, TandemReadProvider};
 use ig_runner::{GraphStore, TaskReadProvider};
 use std::path::PathBuf;
@@ -12,16 +12,23 @@ use tracing::info;
 /// The Hotel enrolls this role with the `ig.` prefix only.
 const ROLE: &str = "intel-graph-runner";
 
+/// Files for reading the Beacon store. All are required once one is named.
+struct Tandem {
+    binding: PathBuf,
+    signing_key: Option<PathBuf>,
+    grant_state: Option<PathBuf>,
+}
+
 /// One store, chosen explicitly. Naming both is refused, so a runner set up
 /// for Beacon can never answer from a SQLite graph.
 fn task_read_provider(
+    guest_id: &str,
+    node_id: Option<&str>,
     graph_db: Option<PathBuf>,
     grants: Option<PathBuf>,
-    binding: Option<PathBuf>,
-    key: Option<PathBuf>,
-    dao_guest: Option<String>,
+    tandem: Option<Tandem>,
 ) -> Result<Arc<dyn DatasourceProvider>> {
-    Ok(match (graph_db, binding) {
+    Ok(match (graph_db, tandem) {
         (Some(_), Some(_)) => {
             anyhow::bail!("set PHILOTIC_IG_GRAPH_DB or PHILOTIC_IG_STORE_BINDING, not both")
         }
@@ -30,14 +37,23 @@ fn task_read_provider(
         }
         // Unset grants mean no record grants, so every read is refused.
         (Some(db), None) => Arc::new(TaskReadProvider::new(GraphStore::new(db), grants)),
-        (None, Some(binding)) => Arc::new(TandemReadProvider::new(
-            ControllerBinding::load(&binding)?,
-            DaoKey::load(&key.context("PHILOTIC_IG_DAO_KEY_FILE is required")?)?,
-            grants.context("PHILOTIC_IG_TASK_READ_GRANTS is required")?,
-            Arc::new(HotelTaskDao {
-                guest_id: dao_guest.unwrap_or_else(|| DAO_ROLE.into()),
-            }),
-        )),
+        (None, Some(files)) => {
+            let provider = TandemReadProvider::new(
+                ControllerBinding::load(&files.binding)?,
+                &files
+                    .signing_key
+                    .context("PHILOTIC_IG_SIGNING_KEY_FILE is required")?,
+                Grants::new(
+                    grants.context("PHILOTIC_IG_TASK_READ_GRANTS is required")?,
+                    files
+                        .grant_state
+                        .context("PHILOTIC_IG_GRANT_STATE_FILE is required")?,
+                ),
+                Arc::new(HotelTaskDao),
+            )?;
+            provider.link().ensure_started_as(guest_id, node_id)?;
+            Arc::new(provider)
+        }
     })
 }
 
@@ -52,11 +68,15 @@ async fn main() -> Result<()> {
     );
     let path = |key: &str| std::env::var(key).ok().map(PathBuf::from);
     let task_read = task_read_provider(
+        guest_id,
+        std::env::var("PHILOTIC_NODE_ID").ok().as_deref(),
         path("PHILOTIC_IG_GRAPH_DB"),
         path("PHILOTIC_IG_TASK_READ_GRANTS"),
-        path("PHILOTIC_IG_STORE_BINDING"),
-        path("PHILOTIC_IG_DAO_KEY_FILE"),
-        std::env::var("PHILOTIC_IG_DAO_GUEST").ok(),
+        path("PHILOTIC_IG_STORE_BINDING").map(|binding| Tandem {
+            binding,
+            signing_key: path("PHILOTIC_IG_SIGNING_KEY_FILE"),
+            grant_state: path("PHILOTIC_IG_GRANT_STATE_FILE"),
+        }),
     )?;
 
     // Beacon build approvals are opt-in: served only when the incoming
@@ -117,9 +137,18 @@ mod tests {
     #[test]
     fn a_runner_serves_exactly_one_store() {
         let some = || Some(PathBuf::from("/nonexistent"));
-        assert!(task_read_provider(None, some(), None, some(), None).is_err());
-        assert!(task_read_provider(some(), some(), some(), some(), None).is_err());
-        let sqlite = task_read_provider(some(), None, None, None, None).unwrap();
+        let tandem = || {
+            Some(Tandem {
+                binding: "/nonexistent".into(),
+                signing_key: some(),
+                grant_state: some(),
+            })
+        };
+        let choose = |db, tandem| task_read_provider(ROLE, None, db, some(), tandem);
+        assert!(choose(None, None).is_err());
+        assert!(choose(some(), tandem()).is_err());
+        assert!(choose(None, tandem()).is_err(), "files that do not exist");
+        let sqlite = choose(some(), None).unwrap();
         assert_eq!(sqlite.tool_descriptors()[0].version, 2);
     }
 }

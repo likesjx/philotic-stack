@@ -27,6 +27,8 @@ tracing = "0.1"
 tracing-subscriber = "0.3"
 uuid = { version = "1", features = ["v4"] }
 
+[dev-dependencies]
+datasource = { path = "../datasource", features = ["test-support"] }
 
 # Clippy ratchet: this crate is warning-free and must stay that way.
 [lints]

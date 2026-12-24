@@ -13,9 +13,10 @@
 //!
 //! Order of checks:
 //!
-//! 1. Before the store is asked: arguments, Hotel-attested caller, resource,
-//!    and a record grant for this caller, task and store binding.
-//! 2. After it answers: the DAO's signature, binding, request id and task id.
+//! 1. Before the store is asked: arguments, Hotel-attested caller, issuer and
+//!    resource, and a record grant for this caller and task (see [`grants`]).
+//! 2. After it answers: the DAO's signature, and that the reply is for exactly
+//!    this request and this store.
 //! 3. At release: the caller's expiry and the grant are checked again, and
 //!    `authority_revision` comes from the grant as it stands at that moment.
 //!
@@ -23,6 +24,9 @@
 //! read was running all give the same `not_readable` answer. A reply that does
 //! not match gives an error with nothing from the reply in it. There is no
 //! other store to fall back to.
+//!
+//! Until step 3 has passed, a log line names only the request's own random id.
+//! The task appears, as a hash, in the one line for an answer that is released.
 
 use crate::{
     Caller, MAX_TASK_REF, NOT_READABLE, REQUIRED_SCOPE, REVISION_CONFLICT, TOOL, caller_from_trust,
@@ -31,18 +35,23 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use async_trait::async_trait;
 use datasource::controller::{DatasourceProvider, DatasourceTask, ProviderOutput};
+use datasource::protected_file::{self, Access};
 use datasource::task_dao::{
-    DAO_ROLE, DaoKey, OPERATION, ReadReply, ReadRequest, StoreBinding, TaskOutcome,
+    DAO_ROLE, GrantRef, Link, OPERATION, Party, Peer, ReadReply, ReadRequest, StoreBinding,
+    TaskOutcome,
 };
+use grants::{Authority, Grants};
 use philotic_client::{
     GuestIdentity, IpcRequest, IpcResponse, PhiloticClient, RunnerToolDescriptor,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
+
+pub mod grants;
 
 /// v3: answers carry `provenance`. A new version, because the Hotel and the
 /// Membrane key a tool's contract on its name and version.
@@ -76,79 +85,50 @@ pub fn descriptor() -> RunnerToolDescriptor {
     }
 }
 
-/// The controller's own configuration: which resource it serves, from which
-/// graph. Nothing here can come from a caller.
+/// The controller's own configuration: which resource it serves, for which
+/// issuer, from which graph, and which store runner it asks. Nothing here can
+/// come from a caller.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerBinding {
     pub resource: String,
+    pub issuer: String,
     pub store: StoreBinding,
+    pub runner: Party,
+    pub store_runner: Peer,
+}
+
+/// `https://`, a plain host with an optional port, and what follows it.
+fn https_parts(url: &str) -> Option<(&str, &str)> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let (name, port) = host.split_once(':').unwrap_or((host, "443"));
+    let plain = |text: &str, also: &[u8]| {
+        text.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || also.contains(&b))
+    };
+    let host_ok = !name.is_empty() && plain(name, b".-") && port.parse::<u16>().is_ok();
+    let path_ok = path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"/._~-".contains(&b))
+        && !path.split('/').any(|part| part == "." || part == "..");
+    (host_ok && path_ok).then_some((host, path))
 }
 
 impl ControllerBinding {
     pub fn load(path: &Path) -> Result<Self> {
-        let raw = std::fs::read_to_string(path).context("read controller binding")?;
+        let raw = protected_file::read(path, Access::Config).context("controller binding")?;
         let binding: Self = serde_json::from_str(&raw).context("parse controller binding")?;
         binding.store.validate()?;
         ensure!(
-            binding.resource.starts_with("https://") && binding.resource.ends_with(RESOURCE_PATH),
-            "resource must be an https address ending in {RESOURCE_PATH}"
+            https_parts(&binding.resource).is_some_and(|(_, path)| path == RESOURCE_PATH),
+            "resource must be https, a host and exactly {RESOURCE_PATH}"
+        );
+        ensure!(
+            https_parts(&binding.issuer).is_some(),
+            "issuer must be an https origin with an optional path"
         );
         Ok(binding)
-    }
-}
-
-/// This subject, through this client, may read these tasks in this one graph
-/// until `expires_at`. `revision` goes up whenever the grant changes.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StoreGrant {
-    pub subject_ref: String,
-    pub client_id: String,
-    pub store: StoreBinding,
-    pub task_refs: Vec<String>,
-    pub revision: u64,
-    pub expires_at: u64,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoreGrants {
-    grants: Vec<StoreGrant>,
-}
-
-impl StoreGrants {
-    /// An unreadable or malformed file grants nothing.
-    fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .context("read grant file")
-            .and_then(|raw| serde_json::from_str(&raw).context("parse grant file"))
-            .unwrap_or_else(|err| {
-                warn!(event = "ig_task_read", "record grants unavailable: {err:#}");
-                Self::default()
-            })
-    }
-
-    /// Revision of the grant that allows this read now, if one does.
-    fn authority(
-        &self,
-        caller: &Caller,
-        store: &StoreBinding,
-        task: &str,
-        now: u64,
-    ) -> Option<u64> {
-        self.grants
-            .iter()
-            .filter(|grant| {
-                grant.subject_ref == caller.subject_ref
-                    && grant.client_id == caller.client_id
-                    && grant.store == *store
-                    && grant.revision >= 1
-                    && now < grant.expires_at
-                    && grant.task_refs.iter().any(|granted| granted == task)
-            })
-            .map(|grant| grant.revision)
-            .max()
     }
 }
 
@@ -160,16 +140,14 @@ pub trait TaskDao: Send + Sync {
 
 /// Through the local Hotel. Each call uses its own short-lived guest, because
 /// the runner's main connection only receives new tool calls.
-pub struct HotelTaskDao {
-    /// Guest id of the store runner. Always named, so the Hotel never goes
-    /// looking for the role on another node.
-    pub guest_id: String,
-}
+pub struct HotelTaskDao;
 
 #[async_trait]
 impl TaskDao for HotelTaskDao {
     async fn read(&self, request: &ReadRequest) -> Result<ReadReply> {
-        let node = std::env::var("PHILOTIC_NODE_ID").unwrap_or_else(|_| "local-aiua-01".into());
+        // Always this Hotel and one named guest, so the Hotel never goes
+        // looking for the role on another node.
+        let node = request.audience.hotel.clone();
         let role = "intel-graph-dao-reply";
         let guest_id = format!("{role}-{}", request.request_id);
         tokio::time::timeout(DAO_DEADLINE, async {
@@ -183,7 +161,7 @@ impl TaskDao for HotelTaskDao {
                 .send_request(IpcRequest::EmitTask {
                     target_node: node.clone(),
                     target_role: DAO_ROLE.into(),
-                    target_guest_id: Some(self.guest_id.clone()),
+                    target_guest_id: Some(request.audience.guest.clone()),
                     task_json: json!({
                         "action": "execute_tool",
                         "tool_name": OPERATION,
@@ -222,27 +200,36 @@ impl TaskDao for HotelTaskDao {
 }
 
 pub struct TandemReadProvider {
-    binding: ControllerBinding,
-    key: DaoKey,
-    grants: PathBuf,
+    resource: String,
+    issuer: String,
+    store: StoreBinding,
+    link: Link,
+    grants: Grants,
     dao: Arc<dyn TaskDao>,
     clock: fn() -> u64,
 }
 
 impl TandemReadProvider {
+    /// `key_file` holds this runner's own signing key.
     pub fn new(
         binding: ControllerBinding,
-        key: DaoKey,
-        grants: PathBuf,
+        key_file: &Path,
+        grants: Grants,
         dao: Arc<dyn TaskDao>,
-    ) -> Self {
-        Self {
-            binding,
-            key,
+    ) -> Result<Self> {
+        Ok(Self {
+            link: Link::load(binding.runner, key_file, binding.store_runner)?,
+            resource: binding.resource,
+            issuer: binding.issuer,
+            store: binding.store,
             grants,
             dao,
             clock: now_secs,
-        }
+        })
+    }
+
+    pub fn link(&self) -> &Link {
+        &self.link
     }
 
     #[cfg(test)]
@@ -251,65 +238,79 @@ impl TandemReadProvider {
         self
     }
 
-    /// The caller and the revision of the grant that lets it read this task
-    /// right now, or why not.
+    /// The caller and the grant that lets it read this task right now, or why
+    /// not.
     fn authorize(
         &self,
         task: &DatasourceTask,
         task_id: &str,
-    ) -> std::result::Result<(Caller, u64), &'static str> {
+    ) -> std::result::Result<(Caller, Authority), &'static str> {
         let now = (self.clock)();
         let caller = caller_from_trust(task.trust.as_ref(), now).ok_or("caller")?;
-        let resource = task.trust.as_ref().and_then(|t| t["resource"].as_str());
-        if resource != Some(self.binding.resource.as_str()) {
+        let attested = |field: &str| task.trust.as_ref().and_then(|t| t[field].as_str());
+        if attested("issuer") != Some(self.issuer.as_str()) {
+            return Err("issuer");
+        }
+        if attested("resource") != Some(self.resource.as_str()) {
             return Err("resource");
         }
-        StoreGrants::load(&self.grants)
-            .authority(&caller, &self.binding.store, task_id, now)
-            .map(|revision| (caller, revision))
-            .ok_or("grant")
+        match self.grants.authority(&caller, &self.store, task_id, now) {
+            Ok(Some(authority)) => Ok((caller, authority)),
+            Ok(None) => Err("grant"),
+            Err(err) => {
+                warn!(event = "ig_task_read", "record grants unavailable: {err:#}");
+                Err("grants_unavailable")
+            }
+        }
     }
 
     pub async fn answer(&self, task: &DatasourceTask) -> Result<Value> {
         ensure!(task.kind.as_str() == TOOL, "ig runner serves only {TOOL}");
         let input = parse_input(&task.parameters)?;
-        let turn_ref = task.turn_id.as_deref().map(reference).unwrap_or_default();
-        // A refusal names the call it belongs to, never the task, not even as
-        // a hash.
+        let request_id = uuid::Uuid::new_v4().to_string();
+        // A refusal is logged under its own random id. It never names the task
+        // or the caller, not even as a hash.
         let not_readable = |why: &str| {
             info!(event = "ig_task_read", version = VERSION, outcome = "not_readable",
-                reason = why, %turn_ref, scope = REQUIRED_SCOPE);
+                reason = why, %request_id);
             json!({"error": NOT_READABLE})
         };
 
-        if let Err(why) = self.authorize(task, &input.task_ref) {
-            return Ok(not_readable(why));
-        }
+        let (_, authority) = match self.authorize(task, &input.task_ref) {
+            Ok(allowed) => allowed,
+            Err(why) => return Ok(not_readable(why)),
+        };
 
-        let store = &self.binding.store;
-        let request_id = uuid::Uuid::new_v4().to_string();
+        let store = &self.store;
+        let turn_ref = task.turn_id.as_deref().map(reference).unwrap_or_default();
         let request = ReadRequest::sign(
-            &self.key,
+            &self.link,
             store,
             &request_id,
             &input.task_ref,
+            GrantRef {
+                generation: authority.generation,
+                revision: authority.revision,
+                turn_ref: turn_ref.clone(),
+            },
             (self.clock)(),
         );
         let outcome = self
             .dao
             .read(&request)
             .await
-            .and_then(|reply| reply.accept(&self.key, &request))
+            .and_then(|reply| reply.accept(&self.link, &request, (self.clock)()))
             .inspect_err(|err| {
                 warn!(event = "ig_task_read", version = VERSION, outcome = "withheld",
-                    %turn_ref, %request_id, "{err:#}");
+                    %request_id, "{err:#}");
             })?;
 
         // The read took time. Only authority that still stands releases it.
-        let (caller, authority_revision) = match self.authorize(task, &input.task_ref) {
-            Ok(authority) => authority,
+        let (caller, authority) = match self.authorize(task, &input.task_ref) {
+            Ok(allowed) => allowed,
             Err(_) => return Ok(not_readable("revoked")),
         };
+        let authority_revision = authority.revision;
         let TaskOutcome::Found { revision, status } = outcome else {
             return Ok(not_readable("missing"));
         };
@@ -325,12 +326,12 @@ impl TandemReadProvider {
             .is_some_and(|expected| expected != revision);
         info!(event = "ig_task_read", version = VERSION,
             outcome = if conflict { "revision_conflict" } else { "ok" },
-            %turn_ref, %request_id,
+            %request_id, %turn_ref, scope = REQUIRED_SCOPE,
             task_ref = %reference(&input.task_ref),
             caller_ref = %caller.subject_ref,
             client_id = %caller.client_id,
             store = %store.store, graph_id = %store.graph_id, namespace = %store.namespace,
-            authority_revision, revision);
+            authority_generation = authority.generation, authority_revision, revision);
         if conflict {
             return Ok(
                 json!({"error": REVISION_CONFLICT, "current_revision": revision,

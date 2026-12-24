@@ -688,6 +688,17 @@ fn is_runner_tool(spec: &ansible_mesh_core::mcp_endpoint::McpToolSpec) -> bool {
     )
 }
 
+/// The runner tool version an endpoint's own configuration names.
+fn bound_runner_version(spec: &ansible_mesh_core::mcp_endpoint::McpToolSpec) -> Option<u32> {
+    match &spec.inbound_transform {
+        ansible_mesh_core::mcp_endpoint::McpInboundTransform::FieldMap {
+            target: ansible_mesh_core::mcp_route::McpRouteTarget::RunnerTool { version, .. },
+            ..
+        } => Some(*version),
+        _ => None,
+    }
+}
+
 async fn runner_tool_descriptor(
     state: &SharedState,
     endpoint_id: &str,
@@ -995,18 +1006,19 @@ async fn await_dispatch_outcome(
     }
 }
 
-/// Tools whose answers are rebuilt to a fixed shape, with the one descriptor
-/// version each projection knows. Every other tool takes the generic path.
+/// Tools whose answers are rebuilt to a fixed shape, with the descriptor
+/// versions that have a projection. Every other tool takes the generic path.
 type Projection = fn(Value, DispatchOutcome) -> JsonRpcResponse;
-fn fixed_projection(tool_name: &str) -> Option<(u32, Projection)> {
+fn fixed_projections(tool_name: &str) -> &'static [(u32, Projection)] {
     match tool_name {
-        crate::ig_task_read::TOOL => {
-            Some((crate::ig_task_read::VERSION, crate::ig_task_read::project))
-        }
+        crate::ig_task_read::TOOL => &[
+            (2, crate::ig_task_read::project_v2),
+            (3, crate::ig_task_read::project_v3),
+        ],
         crate::muninn_recall::TOOL => {
-            Some((crate::muninn_recall::VERSION, crate::muninn_recall::project))
+            &[(crate::muninn_recall::VERSION, crate::muninn_recall::project)]
         }
-        _ => None,
+        _ => &[],
     }
 }
 
@@ -1233,11 +1245,17 @@ async fn handle_tools_call(
         // Pre-approval rules are the only approval bypass. Loopback callers get
         // no special treatment: the provisioning turn is the authorization event,
         // and local processes are not implicitly the operator.
-        // A projected tool is served only at the version its projection knows.
-        let projection = fixed_projection(tool_name);
-        if let Some((version, _)) = projection
-            && runner_tool_version != Some(version)
-        {
+        // A projected tool is served only at a version that has a projection,
+        // and only at the one this endpoint is bound to.
+        let projections = fixed_projections(tool_name);
+        let projection = projections
+            .iter()
+            .find(|(version, _)| {
+                runner_tool_version == Some(*version)
+                    && bound_runner_version(&tool_spec) == Some(*version)
+            })
+            .copied();
+        if !projections.is_empty() && projection.is_none() {
             return JsonRpcResponse::err(id, error_code::TOOL_NOT_FOUND, "runner tool unavailable");
         }
 

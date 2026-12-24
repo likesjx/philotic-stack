@@ -1253,9 +1253,12 @@ dependencies = [
  "anyhow",
  "async-trait",
  "blake3",
+ "ed25519-dalek",
+ "libc",
  "philotic-client",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2965,11 +2968,13 @@ dependencies = [
  "datasource",
  "neo4rs",
  "philotic-client",
+ "serde",
  "serde_json",
  "tempfile",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

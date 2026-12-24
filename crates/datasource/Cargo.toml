@@ -3,16 +3,25 @@ name = "datasource"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+# Synthetic identities for the tests of the runners that use this crate.
+test-support = []
+
 [dependencies]
 anyhow = "1.0"
 async-trait = "0.1"
 blake3 = "1"
+ed25519-dalek = "2"
+libc = "0.2"
 philotic-client = { path = "../philotic-client" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1.42", features = ["macros", "rt-multi-thread", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 # Clippy ratchet: this crate is warning-free and must stay that way.
 [lints]

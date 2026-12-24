@@ -5,25 +5,54 @@
 //! and it runs one fixed query with bound parameters: callers never send
 //! Cypher. See [`datasource::task_dao`] for the signed request and reply.
 //!
-//! A task is one node:
+//! # Record (read model v1)
+//!
+//! A task is one node. This is the projection this read needs, not the
+//! ontology:
 //!
 //! ```text
-//! (:IgNode {graph_id, namespace, id, kind: 'task', revision, status})
+//! (:IgNode {graph_id, namespace, id, kind, revision, status})
 //! ```
 //!
-//! `revision` is an integer of 1 or more that the writer raises on every
-//! change. This runner never writes and never creates schema. If two nodes
-//! share an id, or a record is incomplete, it refuses instead of choosing.
+//! - **Key:** `(graph_id, namespace, id)`, nothing else. `kind` is not part of
+//!   it: one id names one node, whatever its kind. A node whose `kind` is not
+//!   `task` is not a task, so it reads as missing.
+//! - **Uniqueness:** the graph must hold this constraint, and the runner
+//!   refuses every read until it does. It never creates it.
+//!
+//!   ```text
+//!   CREATE CONSTRAINT ON (n:IgNode)
+//!     ASSERT n.graph_id, n.namespace, n.id IS UNIQUE;
+//!   ```
+//!
+//! - **`revision`:** an integer of 1 or more. The writer raises it by one in
+//!   the same transaction as any change to the node.
+//! - **`status`:** lower case letters, digits and underscores, starting with a
+//!   letter. The writer stores that form; this runner never converts one.
+//!
+//! Two nodes under one key, or a record that breaks a rule, is refused instead
+//! of choosing or repairing.
+//!
+//! # Logs
+//!
+//! The runner cannot know whether its answer will be released, so it logs the
+//! request's random id and what kind of outcome it had, never the task.
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use datasource::controller::{
     CONTRACT_ERROR_MARKER, DatasourceProvider, DatasourceTask, ProviderOutput,
 };
+use datasource::protected_file::{self, Access};
 use datasource::task_dao::{
-    DaoKey, MAX_STATUS, OPERATION, ReadReply, ReadRequest, StoreBinding, TaskOutcome,
+    Link, OPERATION, Party, Peer, ReadReply, ReadRequest, SeenRequests, StoreBinding, TaskOutcome,
+    is_canonical_status,
 };
 use neo4rs::{ConfigBuilder, Graph, query};
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -34,8 +63,28 @@ use tracing::{info, warn};
 const QUERY_DEADLINE: Duration = Duration::from_secs(10);
 
 const READ_TASK: &str = "MATCH (n:IgNode {graph_id: $graph_id, namespace: $namespace, id: $id}) \
-     WHERE n.kind = 'task' \
-     RETURN n.revision AS revision, n.status AS status LIMIT 2";
+     RETURN n.kind AS kind, n.revision AS revision, n.status AS status LIMIT 2";
+const READ_CONSTRAINTS: &str = "SHOW CONSTRAINT INFO";
+const KEY: [&str; 3] = ["graph_id", "id", "namespace"];
+
+/// This runner's own configuration: its store, who it is, and the one
+/// controller it answers.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaoBinding {
+    pub store: StoreBinding,
+    pub runner: Party,
+    pub controller: Peer,
+}
+
+impl DaoBinding {
+    pub fn load(path: &Path) -> Result<Self> {
+        let raw = protected_file::read(path, Access::Config).context("store runner binding")?;
+        let binding: Self = serde_json::from_str(&raw).context("parse store runner binding")?;
+        binding.store.validate()?;
+        Ok(binding)
+    }
+}
 
 /// Where tasks are looked up. The binding is the runner's own.
 #[async_trait]
@@ -45,27 +94,77 @@ pub trait TaskStore: Send + Sync {
 
 pub struct MemgraphStore {
     graph: Graph,
+    /// Set once the uniqueness constraint has been seen.
+    unique: AtomicBool,
+}
+
+/// `host:port` with a loopback address, optionally after `bolt://`. A name such
+/// as `localhost` is refused, because something else decides where it points.
+fn loopback(uri: &str) -> Result<SocketAddr> {
+    uri.strip_prefix("bolt://")
+        .unwrap_or(uri)
+        .parse::<SocketAddr>()
+        .ok()
+        .filter(|address| address.ip().is_loopback() && address.port() != 0)
+        .context("Memgraph address must be a loopback IP address and port")
+}
+
+/// What went wrong, without the driver's text: that can quote a value.
+fn driver_error(err: neo4rs::Error) -> anyhow::Error {
+    use neo4rs::Error;
+    anyhow::anyhow!(match err {
+        Error::IOError { .. } | Error::ConnectionError => {
+            "Memgraph is not reachable"
+        }
+        Error::AuthenticationError(_) => "Memgraph refused the login",
+        _ => "Memgraph could not run the read",
+    })
 }
 
 impl MemgraphStore {
     /// Opens no connection yet; the first read does. A login is required.
     pub fn new(uri: &str, user: &str, password: &str) -> Result<Self> {
         ensure!(
-            !uri.is_empty() && !user.is_empty() && !password.is_empty(),
-            "Memgraph address, user and password are all required"
+            !user.is_empty() && !password.is_empty(),
+            "Memgraph user and password are both required"
         );
         let config = ConfigBuilder::default()
-            .uri(uri)
+            .uri(format!("bolt://{}", loopback(uri)?))
             .user(user)
             .password(password)
             .max_connections(2)
             .build()?;
         Ok(Self {
             graph: Graph::connect(config)?,
+            unique: AtomicBool::new(false),
         })
     }
 
+    /// Without the constraint, "one node per key" is only a hope.
+    async fn require_unique_key(&self) -> Result<()> {
+        if self.unique.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut rows = self
+            .graph
+            .execute_read(query(READ_CONSTRAINTS))
+            .await
+            .map_err(driver_error)?;
+        while let Some(row) = rows.next().await.map_err(driver_error)? {
+            let text = |name: &str| row.get::<String>(name).unwrap_or_default();
+            let mut properties = row.get::<Vec<String>>("properties").unwrap_or_default();
+            properties.sort();
+            if text("constraint type") == "unique" && text("label") == "IgNode" && properties == KEY
+            {
+                self.unique.store(true, Ordering::Release);
+                return Ok(());
+            }
+        }
+        bail!("the graph has no uniqueness constraint on the task key")
+    }
+
     async fn read(&self, binding: &StoreBinding, id: &str) -> Result<TaskOutcome> {
+        self.require_unique_key().await?;
         let mut rows = self
             .graph
             .execute_read(
@@ -74,22 +173,28 @@ impl MemgraphStore {
                     .param("namespace", binding.namespace.as_str())
                     .param("id", id),
             )
-            .await?;
-        let Some(row) = rows.next().await? else {
+            .await
+            .map_err(driver_error)?;
+        let Some(row) = rows.next().await.map_err(driver_error)? else {
             return Ok(TaskOutcome::Missing);
         };
         ensure!(
-            rows.next().await?.is_none(),
-            "more than one task has this id"
+            rows.next().await.map_err(driver_error)?.is_none(),
+            "more than one record has this key"
         );
         // A missing or mistyped property is an error, never a default.
+        let kind = row.get::<String>("kind").ok();
+        let kind = kind.context("record has no kind")?;
+        if kind != "task" {
+            return Ok(TaskOutcome::Missing);
+        }
         let revision = row.get::<i64>("revision").ok().filter(|r| *r >= 1);
         let status = row
             .get::<String>("status")
             .ok()
-            .filter(|s| !s.is_empty() && s.chars().count() <= MAX_STATUS);
+            .filter(|status| is_canonical_status(status));
         let (Some(revision), Some(status)) = (revision, status) else {
-            bail!("task record is incomplete");
+            bail!("task record is not valid");
         };
         Ok(TaskOutcome::Found {
             revision: revision.unsigned_abs(),
@@ -116,15 +221,17 @@ fn now_secs() -> u64 {
 
 pub struct TaskReadDao<S> {
     binding: StoreBinding,
-    key: DaoKey,
+    link: Link,
+    seen: SeenRequests,
     store: S,
 }
 
 impl<S: TaskStore> TaskReadDao<S> {
-    pub fn new(binding: StoreBinding, key: DaoKey, store: S) -> Self {
+    pub fn new(binding: StoreBinding, link: Link, store: S) -> Self {
         Self {
             binding,
-            key,
+            link,
+            seen: SeenRequests::new(now_secs()),
             store,
         }
     }
@@ -137,24 +244,25 @@ impl<S: TaskStore> TaskReadDao<S> {
         // The error text stays fixed: a parse error can quote the input.
         let request: ReadRequest = serde_json::from_value(task.parameters.clone())
             .map_err(|_| anyhow::anyhow!("{CONTRACT_ERROR_MARKER} invalid store request"))?;
-        if let Err(err) = request.verify(&self.key, &self.binding, now_secs()) {
+        if let Err(err) = request.admit(&self.link, &self.binding, &self.seen, now_secs()) {
             // Nothing from an unproven request goes in the log.
             warn!(event = "ig_task_dao", outcome = "refused", "{err:#}");
             return Err(err);
         }
         let outcome = self.store.task(&self.binding, &request.task_id).await;
-        info!(event = "ig_task_dao",
-            outcome = match &outcome {
-                Ok(TaskOutcome::Found { .. }) => "found",
-                Ok(TaskOutcome::Missing) => "missing",
-                Err(_) => "failed",
-            },
-            request_id = %request.request_id,
-            task_ref = &blake3::hash(request.task_id.as_bytes()).to_hex()[..32],
-            store = %self.binding.store, graph_id = %self.binding.graph_id,
-            namespace = %self.binding.namespace);
+        let request_id = &request.request_id;
+        match &outcome {
+            Ok(outcome) => {
+                let outcome = match outcome {
+                    TaskOutcome::Found { .. } => "found",
+                    TaskOutcome::Missing => "missing",
+                };
+                info!(event = "ig_task_dao", outcome, %request_id);
+            }
+            Err(err) => warn!(event = "ig_task_dao", outcome = "failed", %request_id, "{err:#}"),
+        }
         Ok(ReadReply::sign(
-            &self.key,
+            &self.link,
             &self.binding,
             &request,
             outcome?,
