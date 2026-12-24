@@ -21,9 +21,8 @@ name: Release
 # (`gh attestation verify <tarball> -R likesjx/philotic-stack`).
 #
 # Package set: release/packages.toml via scripts/release-packages.sh.
-# Desktop UI: the committed jaredlikes-desktop dist/ is staged when the
-# DESKTOP_REPO_TOKEN secret exists; otherwise philotic-web embeds the
-# placeholder UI. PHILOTIC_DESKTOP_DIR is never set (it runs the broken npm build).
+# Desktop UI: releases build only from this repository, so philotic-web embeds
+# the placeholder UI. PHILOTIC_DESKTOP_DIR is never set (it runs the broken npm build).
 # Homebrew tap: stable tags only; skipped with a notice when TAP_GITHUB_TOKEN
 # is not configured.
 
@@ -101,7 +100,6 @@ jobs:
             platform: darwin
             artifact: darwin-arm64
     env:
-      HAS_DESKTOP_TOKEN: ${{ secrets.DESKTOP_REPO_TOKEN != '' }}
       TARGET: ${{ matrix.target }}
       PLATFORM: ${{ matrix.platform }}
       ARTIFACT: ${{ matrix.artifact }}
@@ -137,45 +135,6 @@ jobs:
           restore-keys: |
             release-${{ matrix.target }}-cargo-
             ${{ matrix.artifact }}-cargo-
-
-      # Same staging as build-linux.yml: copy the private repo's COMMITTED
-      # dist/ into crates/philotic-web/ui-dist (build.rs reuses it, no npm).
-      - name: Check out jaredlikes-desktop (private UI)
-        id: desktop_checkout
-        if: env.HAS_DESKTOP_TOKEN == 'true'
-        continue-on-error: true
-        uses: actions/checkout@v4
-        with:
-          repository: likesjx/jaredlikes-desktop
-          ref: main
-          token: ${{ secrets.DESKTOP_REPO_TOKEN }}
-          path: jaredlikes-desktop
-          persist-credentials: false
-
-      - name: Report desktop UI source
-        env:
-          DESKTOP_OUTCOME: ${{ steps.desktop_checkout.outcome }}
-        run: |
-          if [ "${HAS_DESKTOP_TOKEN}" != "true" ]; then
-            echo "::notice::DESKTOP_REPO_TOKEN not configured — shipping philotic-web with the placeholder UI"
-          elif [ "${DESKTOP_OUTCOME}" = "success" ]; then
-            echo "::notice::desktop UI checked out — staging committed dist/"
-          else
-            echo "::warning::desktop checkout failed (token?) — shipping the placeholder UI"
-          fi
-
-      - name: Stage committed desktop dist into ui-dist
-        if: steps.desktop_checkout.outcome == 'success'
-        run: |
-          set -euo pipefail
-          if [ -f jaredlikes-desktop/dist/index.html ]; then
-            rm -rf crates/philotic-web/ui-dist
-            mkdir -p crates/philotic-web/ui-dist
-            cp -R jaredlikes-desktop/dist/. crates/philotic-web/ui-dist/
-            echo "::notice::staged committed desktop dist into ui-dist"
-          else
-            echo "::warning::jaredlikes-desktop/dist/index.html missing — leaving ui-dist as-is (placeholder fallback)"
-          fi
 
       - name: Build release binaries
         env:

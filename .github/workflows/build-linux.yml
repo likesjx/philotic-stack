@@ -57,46 +57,6 @@ jobs:
           key: linux-x86_64-cargo-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: linux-x86_64-cargo-
 
-      - name: Check out jaredlikes-desktop (private UI)
-        id: desktop_checkout
-        continue-on-error: true
-        uses: actions/checkout@v4
-        with:
-          repository: likesjx/jaredlikes-desktop
-          ref: main
-          token: ${{ secrets.DESKTOP_REPO_TOKEN }}
-          path: jaredlikes-desktop
-          persist-credentials: false
-
-      - name: Report desktop checkout outcome
-        run: |
-          if [ "${{ steps.desktop_checkout.outcome }}" = "success" ]; then
-            echo "::notice::desktop UI checked out — will attempt to prebuild and embed real UI"
-          else
-            echo "::warning::desktop checkout failed (token?) — building placeholder UI, job stays green"
-          fi
-
-      # The jaredlikes-desktop repo commits its built dist/ into its tree, and
-      # its CI `npm run build` is broken (Rollup/dynamic-import resolution), so
-      # we do NOT rebuild. We stage the committed dist/ directly into
-      # crates/philotic-web/ui-dist/. Resilient: a missing dist/ leaves ui-dist
-      # as-is so build.rs falls back to the placeholder and the job stays green.
-      # We deliberately do NOT set PHILOTIC_DESKTOP_DIR — that would make
-      # build.rs run npm itself and panic (fatal). Instead build.rs reuses
-      # whatever ui-dist we stage here (reuse-cached path, no npm).
-      - name: Stage committed desktop dist into ui-dist
-        if: steps.desktop_checkout.outcome == 'success'
-        run: |
-          set -euo pipefail
-          if [ -f jaredlikes-desktop/dist/index.html ]; then
-            rm -rf crates/philotic-web/ui-dist
-            mkdir -p crates/philotic-web/ui-dist
-            cp -R jaredlikes-desktop/dist/. crates/philotic-web/ui-dist/
-            echo "::notice::staged committed desktop dist into ui-dist ($(ls crates/philotic-web/ui-dist | tr '\n' ' '))"
-          else
-            echo "::warning::jaredlikes-desktop/dist/index.html missing — leaving ui-dist as-is (placeholder fallback)"
-          fi
-
       - name: Build release binaries
         env:
           # Baked into every binary via philotic_client::build_sha() and logged
