@@ -179,6 +179,15 @@ pub struct OwnDir {
     dir: File,
 }
 
+impl Drop for OwnDir {
+    /// Closing alone is not enough: a program this process is just starting can
+    /// still hold a copy of the descriptor, and the lock with it.
+    fn drop(&mut self) {
+        // SAFETY: `dir` is an open descriptor for the length of the call.
+        let _ = done(unsafe { libc::flock(self.dir.as_raw_fd(), libc::LOCK_UN) });
+    }
+}
+
 impl OwnDir {
     /// The directory that holds `path`. Fails if another process has it.
     pub fn lock(path: &Path) -> Result<Self> {
@@ -388,7 +397,10 @@ mod tests {
         let other = Access::Published { by: my_uid() + 1 };
         assert!(own.create(OsStr::new("x"), other, "x").is_err());
 
+        // As a program that was being started at that moment would hold it.
+        let copy = own.dir.try_clone().unwrap();
         drop(own);
         OwnDir::lock(&state).unwrap();
+        drop(copy);
     }
 }
