@@ -325,7 +325,7 @@ mod tests {
             resource: Some(resource),
         })
     }
-    const IG: &str = "https://mcp.example/intelligraph/mcp";
+    const IG: &str = "https://mcp.example/intelgraph/mcp";
     const MEMORY: &str = "https://mcp.example/memory/mcp";
     fn memory_active() -> serde_json::Value {
         let mut reply = active();
@@ -418,15 +418,15 @@ mod tests {
     }
     fn active() -> serde_json::Value {
         serde_json::json!({"active":true,"iss":"https://issuer.example","sub":"owner",
-            "client_id":"claude","aud":"https://mcp.example/intelligraph/mcp",
-            "scope":"intelligraph:task.read other","iat":100,"exp":1000,"grant_version":"0:1"})
+            "client_id":"claude","aud":"https://mcp.example/intelgraph/mcp",
+            "scope":"ig:task.read other","iat":100,"exp":1000,"grant_version":"0:1"})
     }
 
     #[tokio::test]
     async fn active_token_maps_to_principal_and_is_cached() {
         let (gate, fake) = gate(active());
         let p = gate.principal("tok", 500).await.unwrap();
-        assert_eq!(p.scope, vec!["intelligraph:task.read", "other"]);
+        assert_eq!(p.scope, vec!["ig:task.read", "other"]);
         assert_eq!(p.client_id, "claude");
         gate.principal("tok", 510).await.unwrap();
         assert_eq!(fake.calls.load(Ordering::SeqCst), 1, "cached within 30s");

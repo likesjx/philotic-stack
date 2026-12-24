@@ -198,7 +198,7 @@ pub fn build_router(state: SharedState) -> Router {
             get(resource_metadata_for_path),
         )
         .route("/mcp", post(handle_mcp).get(handle_mcp_sse))
-        // One OAuth protected resource per path, e.g. `/intelligraph/mcp`.
+        // One OAuth protected resource per path, e.g. `/intelgraph/mcp`.
         // Serves only the tools bound to that resource; nothing else is
         // listed or callable there.
         .route("/:resource/mcp", post(handle_resource_mcp))
@@ -213,8 +213,8 @@ fn native_oauth(state: &MembraneState) -> Option<native_memory::oauth::ResourceC
         .and_then(|c| c.oauth)
 }
 /// RFC 9728 metadata URL for a resource: origin, the well-known prefix, then
-/// the resource path (`https://h/intelligraph/mcp` ->
-/// `https://h/.well-known/oauth-protected-resource/intelligraph/mcp`).
+/// the resource path (`https://h/intelgraph/mcp` ->
+/// `https://h/.well-known/oauth-protected-resource/intelgraph/mcp`).
 pub(crate) fn oauth_metadata_url(resource: &str) -> Option<String> {
     let (scheme, rest) = resource.split_once("://")?;
     let (host, path) = rest.split_once('/').unwrap_or((rest, ""));

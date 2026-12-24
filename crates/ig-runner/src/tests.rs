@@ -48,7 +48,7 @@ fn grant(task_refs: &[&str], expires_at: u64) -> Value {
 
 fn trust() -> Value {
     json!({"scheme": "oauth_resource", "issuer": "https://jaredlikes.com",
-        "resource": "https://mcp.jaredlikes.com/intelligraph/mcp", "scope": REQUIRED_SCOPE,
+        "resource": "https://mcp.jaredlikes.com/intelgraph/mcp", "scope": REQUIRED_SCOPE,
         "client_id": CLIENT, "subject_ref": SUBJECT, "grant_version": "0:1", "expires_at": NOW + 60})
 }
 
