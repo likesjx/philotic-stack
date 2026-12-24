@@ -59,25 +59,7 @@ pub(super) const CRON_TICKER_ONLY_TASK_KEYS: [&str; 3] =
 /// task unchanged (same string) when nothing was forged or it is not a JSON
 /// object.
 pub(in crate::service) fn strip_forged_cron_keys(task_json: String) -> (String, Vec<&'static str>) {
-    if !CRON_TICKER_ONLY_TASK_KEYS
-        .iter()
-        .any(|key| task_json.contains(key))
-    {
-        return (task_json, Vec::new());
-    }
-    let Ok(serde_json::Value::Object(mut obj)) =
-        serde_json::from_str::<serde_json::Value>(&task_json)
-    else {
-        return (task_json, Vec::new());
-    };
-    let removed: Vec<&'static str> = CRON_TICKER_ONLY_TASK_KEYS
-        .into_iter()
-        .filter(|key| obj.remove(*key).is_some())
-        .collect();
-    if removed.is_empty() {
-        return (task_json, removed);
-    }
-    (serde_json::Value::Object(obj).to_string(), removed)
+    super::task_fields::remove_task_keys(task_json, &CRON_TICKER_ONLY_TASK_KEYS)
 }
 
 /// Does `identity` own `job`? Ownership is by AGENT: a job created by any of
