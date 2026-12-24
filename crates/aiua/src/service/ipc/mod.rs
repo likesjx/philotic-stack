@@ -3114,6 +3114,8 @@ impl IpcServer {
         task_id: Uuid,
         task_json: String,
     ) -> bool {
+        let task_json =
+            task_fields::without_hotel_built_fields(task_json, source_node, target_role, task_id);
         if let Err(err) = Self::hydrate_agent_graph_snapshot(&task_json) {
             warn!(
                 "Failed to hydrate agent graph snapshot before delivering task {} to role='{}' guest={:?}: {}",
@@ -4178,10 +4180,17 @@ impl IpcServer {
                         identity.guest_id
                     );
                     for task in parked {
+                        // Parked tasks skip `deliver_inbound_task`.
+                        let task_json = task_fields::without_hotel_built_fields(
+                            task.task_json,
+                            &task.source_node,
+                            &identity.guest_id,
+                            task.task_id,
+                        );
                         follow_up_responses.push(IpcResponse::InboundTask {
                             source_node: task.source_node,
                             task_id: task.task_id,
-                            task_json: task.task_json,
+                            task_json,
                         });
                     }
                 }
@@ -4260,8 +4269,12 @@ impl IpcServer {
             } => {
                 info!("PublishMessage for role: {}", target_role);
                 let task_id = Uuid::new_v4();
-                // CronTicker-only keys are never trusted from a guest (DEF-220).
-                let (payload_json, _) = strip_forged_cron_keys(payload.to_string());
+                let (payload_json, payload) = task_fields::guest_task_as_delivered(
+                    payload,
+                    local_node_id,
+                    &target_role,
+                    task_id,
+                );
                 Self::record_session_activity_from_value(
                     graph,
                     &payload,
@@ -4324,8 +4337,12 @@ impl IpcServer {
             } => {
                 info!("CreateTask for role: {}", target_role);
                 let task_id = Uuid::new_v4();
-                // CronTicker-only keys are never trusted from a guest (DEF-220).
-                let (payload_json, _) = strip_forged_cron_keys(payload.to_string());
+                let (payload_json, payload) = task_fields::guest_task_as_delivered(
+                    payload,
+                    local_node_id,
+                    &target_role,
+                    task_id,
+                );
                 Self::record_session_activity_from_value(
                     graph,
                     &payload,
@@ -5571,6 +5588,13 @@ impl IpcServer {
                     target_node, target_role, resolved_target_guest_id
                 );
                 let task_id = Uuid::new_v4();
+                // Applied before the ledger and any peer see the task too.
+                let task_json = task_fields::without_hotel_built_fields(
+                    task_json,
+                    local_node_id,
+                    &target_role,
+                    task_id,
+                );
                 if let Ok(payload) = serde_json::from_str::<serde_json::Value>(&task_json) {
                     Self::record_session_activity_from_value(
                         graph,
@@ -10906,6 +10930,7 @@ pub(super) use self::cron::{
 };
 
 mod surfaces;
+mod task_fields;
 #[allow(unused_imports)]
 use self::surfaces::*;
 #[allow(unused_imports)]

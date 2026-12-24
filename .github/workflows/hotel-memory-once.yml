@@ -1,0 +1,71 @@
+{
+  "name": "One reviewed Hotel Memory candidate",
+  "on": {
+    "push": {
+      "branches": [
+        "ci/hotel-memory-dd319f54-once"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "hotel-memory-dd319f54-once",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "hotel": {
+      "if": "github.repository == 'likesjx/philotic-stack' && github.run_attempt == 1",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 120,
+      "env": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_PROFILE_DEV_DEBUG": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "PHILOTIC_KEYCHAIN_ENABLED": "0",
+        "CMAKE_POLICY_VERSION_MINIMUM": "3.5",
+        "CARGO_HOME": "${{ runner.temp }}/hotel-cargo",
+        "TMPDIR": "${{ runner.temp }}"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "with": {
+            "ref": "${{ github.sha }}",
+            "persist-credentials": false,
+            "fetch-depth": 1
+          }
+        },
+        {
+          "uses": "dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f",
+          "with": {
+            "toolchain": "1.94.0",
+            "targets": "x86_64-unknown-linux-gnu"
+          }
+        },
+        {
+          "name": "Exact source, fresh runner, both save tests and Hotel",
+          "shell": "bash",
+          "run": "set -euo pipefail\n[ \"$GITHUB_RUN_ATTEMPT\" = 1 ]\n[ \"$(id -u)\" != 0 ]\n[ \"$(uname -m)\" = x86_64 ]\n[ \"$(. /etc/os-release; echo \"$ID:$VERSION_ID\")\" = ubuntu:24.04 ]\nidx=$(mktemp); rm \"$idx\"\nexport GIT_INDEX_FILE=\"$idx\"\ngit read-tree HEAD\ngit update-index --force-remove .github/workflows/hotel-memory-once.yml\n[ \"$(git write-tree)\" = dd319f549864412fb9fed6cf4202e11cc2bd1d29 ]\nrm \"$idx\"; unset GIT_INDEX_FILE\nprintf '%s  Cargo.lock\\n' 02c4177bf377bbc75f9f629fdf7806b521f52bdc5011e94d1d19b92b008a2704 | sha256sum -c -\n[ \"$(rustc --version | cut -d' ' -f1-2)\" = 'rustc 1.94.0' ]\npython3 - <<'INNER'\nimport os,subprocess,time,signal,pathlib,hashlib,re,json\nroot=pathlib.Path.cwd(); logs=root/'ci-owned-logs';logs.mkdir(exist_ok=False)\ndef floor():\n s=os.statvfs(root)\n if s.f_bavail*s.f_frsize<4*1024**3:raise RuntimeError('DISK_FLOOR')\ndef run(stage,args):\n floor();start=time.monotonic()\n with open(logs/(stage+'.log'),'xb') as f:\n  q=subprocess.Popen(args,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)\n  try:\n   while q.poll() is None:\n    floor()\n    if time.monotonic()-start>3600:raise RuntimeError('PHASE_TIMEOUT')\n    time.sleep(2)\n   if q.returncode:raise RuntimeError(stage+'_EXIT_'+str(q.returncode))\n  finally:\n   if q.poll() is None:os.killpg(q.pid,signal.SIGKILL);q.wait()\n print(stage,'PASS',hashlib.sha256((logs/(stage+'.log')).read_bytes()).hexdigest())\n# Explicit networked registry acquisition: locked Linux target, but workspace-wide.\n# This broader fetch needs owner scope approval; no credentials/global cache reuse.\nrun('acquire',['cargo','fetch','--locked','--target','x86_64-unknown-linux-gnu'])\nos.environ['CARGO_NET_OFFLINE']='true'\nrun('runner',['cargo','build','--locked','--offline','--target','x86_64-unknown-linux-gnu','-p','memory-recall-runner','--bin','memory-recall-runner'])\nbin_dir=root/'target/x86_64-unknown-linux-gnu/debug';runner=bin_dir/'memory-recall-runner';os.environ['PHILOTIC_TEST_BIN_DIR']=str(bin_dir)\nrunner_before=hashlib.sha256(runner.read_bytes()).hexdigest()\nrun('memory-save',['cargo','test','--locked','--offline','--target','x86_64-unknown-linux-gnu','-p','aiua','--bin','aiua','--','runner_tools::tests::memory_save','--include-ignored','--test-threads=1'])\ntext=(logs/'memory-save.log').read_text()\nfor name in ['a_save_is_refused_as_soon_as_its_scope_is_revoked','the_real_runner_stores_nothing_once_the_save_scope_is_revoked']:\n assert len(re.findall(r'^test \\S*::'+name+r' \\.\\.\\. ok$',text,re.M))==1\nassert re.search(r'test result: ok\\. 2 passed; 0 failed; 0 ignored;',text)\nassert hashlib.sha256(runner.read_bytes()).hexdigest()==runner_before\nrun('hotel',['cargo','build','--locked','--offline','--release','--target','x86_64-unknown-linux-gnu','-p','aiua','--bin','aiua'])\nelf=root/'target/x86_64-unknown-linux-gnu/release/aiua'\nassert elf.read_bytes()[:6]==b'\\x7fELF\\x02\\x01'\nrun('linkage',['readelf','-h','-l','-d','--version-info',str(elf)])\nfloor()\nimport re\n# Fixed bounded categorical projections; raw logs remain runner-local.\ndef text(args):\n p=subprocess.run(args,stdout=subprocess.PIPE,stderr=subprocess.PIPE,timeout=10,check=True);assert len(p.stdout)<1048576;return p.stdout.decode()\ndef first(args):return text(args).splitlines()[0][:160]\nraw=text(['readelf','-l','-d','--version-info',str(elf)])\nneeded=sorted(set(re.findall(r'\\(NEEDED\\).*?\\[([^]]+)\\]',raw)))\nversions=sorted(set(re.findall(r'Name: ((?:GLIBC|GLIBCXX|CXXABI|GCC|OPENSSL)_[A-Za-z0-9_.]+)',raw)))\nmatch=re.search(r'Requesting program interpreter: ([^]]+)',raw);assert match\nversion_meta={'rustc':first(['rustc','--version']),'cargo':first(['cargo','--version']),'gcc':first(['gcc','-dumpfullversion']),'glibc':first(['getconf','GNU_LIBC_VERSION']),'openssl':' '.join(first(['openssl','version']).split()[:2]),'readelf':first(['readelf','--version']),'runner_os':os.environ['RUNNER_OS'],'runner_arch':os.environ['RUNNER_ARCH'],'image_os':os.environ.get('ImageOS','UNKNOWN'),'image_version':os.environ.get('ImageVersion','UNKNOWN')}\nproof={'status':'BUILD_AND_TWO_TESTS_PASS_ABI_REVIEW_PENDING','source_tree':'dd319f549864412fb9fed6cf4202e11cc2bd1d29','commit':os.environ['GITHUB_SHA'],'lock_sha256':'02c4177bf377bbc75f9f629fdf7806b521f52bdc5011e94d1d19b92b008a2704','tests':{'names':['a_save_is_refused_as_soon_as_its_scope_is_revoked','the_real_runner_stores_nothing_once_the_save_scope_is_revoked'],'passed':2,'failed':0,'ignored':0},'fixture_runner_sha256':runner_before,'versions':version_meta,'abi':{'needed':needed,'required_versions':versions,'interpreter':match[1],'rpath_present':bool(re.search(r'\\((?:RPATH|RUNPATH)\\)',raw))},'run_id':os.environ['GITHUB_RUN_ID'],'run_attempt':os.environ['GITHUB_RUN_ATTEMPT']}\nimport os,pathlib,hashlib,json,stat\nTESTS=['a_save_is_refused_as_soon_as_its_scope_is_revoked','the_real_runner_stores_nothing_once_the_save_scope_is_revoked']\ndef stage(binary,proof,dest):\n assert proof['status']=='BUILD_AND_TWO_TESTS_PASS_ABI_REVIEW_PENDING'\n assert proof['source_tree']=='dd319f549864412fb9fed6cf4202e11cc2bd1d29' and proof['lock_sha256']=='02c4177bf377bbc75f9f629fdf7806b521f52bdc5011e94d1d19b92b008a2704'\n assert proof['tests']=={'names':TESTS,'passed':2,'failed':0,'ignored':0}\n assert set(proof)=={'status','source_tree','commit','lock_sha256','tests','fixture_runner_sha256','versions','abi','run_id','run_attempt'} and proof['run_attempt']=='1'\n assert all(len(proof[k])==64 and all(c in '0123456789abcdef' for c in proof[k]) for k in ['fixture_runner_sha256'])\n assert len(proof['commit'])==40 and all(c in '0123456789abcdef' for c in proof['commit'])\n b=pathlib.Path(binary);st=b.lstat();assert stat.S_ISREG(st.st_mode) and st.st_nlink==1 and 0<st.st_size<=128*1024*1024\n fd=os.open(b,os.O_RDONLY|os.O_NOFOLLOW)\n try:\n  actual=os.fstat(fd);assert (actual.st_dev,actual.st_ino)==(st.st_dev,st.st_ino)\n  data=b''\n  with os.fdopen(fd,'rb',closefd=False) as f:data=f.read(128*1024*1024+1)\n  assert len(data)==st.st_size and data[:6]==b'\\x7fELF\\x02\\x01'\n finally:os.close(fd)\n provenance=dict(proof,binary={'name':'aiua','bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'artifact_mode':'inert regular file'},fixture_runner_released=False)\n blob=(json.dumps(provenance,sort_keys=True,indent=2)+'\\n').encode();assert len(blob)<=65536\n # No path-containing arbitrary fields; only fixed-schema caller-derived version/ABI data.\n assert set(proof['versions'])=={'rustc','cargo','gcc','glibc','openssl','readelf','runner_os','runner_arch','image_os','image_version'}\n assert all(type(v) is str and 0<len(v)<=160 and v!='UNKNOWN' and '/' not in v and '\\n' not in v for v in proof['versions'].values())\n assert set(proof['abi'])=={'needed','required_versions','interpreter','rpath_present'}\n assert proof['abi']['interpreter']=='/lib64/ld-linux-x86-64.so.2' and proof['abi']['rpath_present'] is False\n import re\n assert all(re.fullmatch(r'[A-Za-z0-9_.+-]+',v) for v in proof['abi']['needed']+proof['abi']['required_versions'])\n d=pathlib.Path(dest);d.mkdir(mode=0o700)\n for name,payload in [('aiua',data),('provenance.json',blob)]:\n  out=os.open(d/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n  with os.fdopen(out,'wb') as f:f.write(payload);f.flush();os.fsync(f.fileno())\n assert sorted(x.name for x in d.iterdir())==['aiua','provenance.json']\n for f in d.iterdir():s=f.lstat();assert stat.S_ISREG(s.st_mode) and s.st_nlink==1 and not f.is_symlink()\n return provenance\n\nresult=stage(elf,proof,root/\"hotel-artifact-stage\")\nfloor()\nwith open(os.environ[\"GITHUB_OUTPUT\"],\"a\") as out:out.write(\"artifact_ready=true\\n\")\nprint(\"ALLOWLIST_STAGE_VERIFIED\",result[\"binary\"][\"sha256\"])\n\nINNER\n",
+          "id": "proof"
+        },
+        {
+          "name": "Upload only reviewed Hotel binary and sanitized provenance",
+          "if": "success() && steps.proof.outputs.artifact_ready == 'true'",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "hotel-memory-${{ github.sha }}-${{ github.run_id }}",
+            "path": "hotel-artifact-stage/aiua\nhotel-artifact-stage/provenance.json",
+            "retention-days": 1,
+            "compression-level": 6,
+            "if-no-files-found": "error",
+            "overwrite": false,
+            "include-hidden-files": false
+          }
+        }
+      ]
+    }
+  }
+}

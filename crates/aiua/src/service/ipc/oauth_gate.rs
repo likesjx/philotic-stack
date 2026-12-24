@@ -228,6 +228,13 @@ pub struct OAuthGate {
     cache: Mutex<HashMap<[u8; 32], (McpOAuthPrincipal, u64)>>,
 }
 
+fn is_memory_save(principal: &McpOAuthPrincipal) -> bool {
+    principal
+        .scope
+        .iter()
+        .any(|scope| scope == "memory:remember")
+}
+
 impl OAuthGate {
     pub fn new(inspector: Arc<dyn OAuthIntrospector>) -> Self {
         Self::with_inspectors(vec![inspector])
@@ -268,12 +275,17 @@ impl OAuthGate {
         );
         let key = *blake3::hash(token.as_bytes()).as_bytes();
         if let Some((principal, until)) = self.cache.lock().await.get(&key) {
-            if now < *until {
+            if now < *until && !is_memory_save(principal) {
                 return Ok(principal.clone());
             }
         }
         let principal = self.vouch(token).await?;
         ensure!(principal.exp > now, "token expired");
+        // Save authority must be fresh for every Hotel admission/dispatch,
+        // including after a prior descriptor lookup. Recall-only stays cached.
+        if is_memory_save(&principal) {
+            return Ok(principal);
+        }
         let until = principal.exp.min(now + CACHE_SECS);
         let mut cache = self.cache.lock().await;
         if cache.len() >= CACHE_MAX {
@@ -420,6 +432,23 @@ mod tests {
         serde_json::json!({"active":true,"iss":"https://issuer.example","sub":"owner",
             "client_id":"claude","aud":"https://mcp.example/intelligraph/mcp",
             "scope":"intelligraph:task.read other","iat":100,"exp":1000,"grant_version":"0:1"})
+    }
+
+    #[tokio::test]
+    async fn save_authority_never_reuses_a_cached_positive_after_revocation() {
+        let mut reply = memory_active();
+        reply["scope"] = serde_json::json!("memory:recall memory:remember");
+        let (active_gate, fake) = gate(reply);
+        let admitted = active_gate.principal("save", 500).await.unwrap();
+        active_gate.principal("save", 501).await.unwrap();
+        assert_eq!(fake.calls.load(Ordering::SeqCst), 2);
+        assert!(active_gate.cache.lock().await.is_empty());
+
+        let (revoked_gate, revoked) = gate(serde_json::json!({"active": false}));
+        let key = *blake3::hash(b"save").as_bytes();
+        revoked_gate.cache.lock().await.insert(key, (admitted, 530));
+        assert!(revoked_gate.principal("save", 502).await.is_err());
+        assert_eq!(revoked.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

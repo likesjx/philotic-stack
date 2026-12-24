@@ -5,12 +5,17 @@ use ansible_mesh_core::storage::{GuestRecord, HotelRecord};
 use ansible_mesh_core::{NodeCapabilities, sqlite_storage::SqliteGraphStorage};
 use philotic_client::PhiloticClient;
 
+mod memory_save;
+
 struct Fixture {
     graph: Arc<GraphDomain>,
     socket: String,
     server: tokio::task::JoinHandle<()>,
     inboxes: InboxRegistry,
     leases: Arc<Mutex<RuntimeLeaseRegistry>>,
+    parked: Arc<Mutex<HashMap<String, Vec<ParkedInboundTask>>>>,
+    ledger: Mutex<mpsc::UnboundedReceiver<crate::LedgerCommand>>,
+    peer_sockets: Arc<RwLock<HashMap<String, String>>>,
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -20,6 +25,12 @@ impl Drop for Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_gate(super::super::oauth_gate::OAuthGate::new(Arc::new(
+            FakeIssuer,
+        )))
+        .await
+    }
+    async fn with_gate(gate: super::super::oauth_gate::OAuthGate) -> Self {
         let socket = format!("/tmp/runner-tools-{}.sock", Uuid::new_v4());
         let store = SqliteGraphStorage::open(":memory:").unwrap();
         let graph = Arc::new(GraphDomain::new(Arc::new(store.adapter())));
@@ -87,13 +98,13 @@ impl Fixture {
             "preapproval_rules":[{"action_pattern":"life.view.node","target":{"kind":"runner_tool","runner_id":"life-fixture","tool_name":"life.view.node","version":1},"approved_by_turn":"synthetic-fixture","approved_at":now,"expires_at":now+60},
                 {"action_pattern":"ig.task.read","target":{"kind":"runner_tool","runner_id":"ig-fixture","tool_name":"ig.task.read","version":1},"approved_by_turn":"synthetic-fixture","approved_at":now,"expires_at":now+60}]
         }).to_string()).unwrap();
-        let (tx, _rx) = super::super::test_dispatcher_channel();
+        let (tx, ledger) = super::super::test_dispatcher_channel();
         let server = IpcServer::new(socket.clone(), "fixture-node", tx, graph.clone())
-            .with_oauth_gate(Some(Arc::new(super::super::oauth_gate::OAuthGate::new(
-                Arc::new(FakeIssuer),
-            ))));
+            .with_oauth_gate(Some(Arc::new(gate)));
         let inboxes = server.inboxes();
         let leases = server.mcp_membrane_leases.clone();
+        let parked = server.parked_inbound.clone();
+        let peer_sockets = server.peer_sockets.clone();
         let server = tokio::spawn(async move {
             server.run().await.unwrap();
         });
@@ -109,6 +120,9 @@ impl Fixture {
             server,
             inboxes,
             leases,
+            parked,
+            ledger: Mutex::new(ledger),
+            peer_sockets,
         }
     }
     async fn connect(&self, guest: &str, role: &str, tools: Vec<String>) -> PhiloticClient {
@@ -1200,4 +1214,501 @@ async fn a_write_role_claiming_read_only_is_still_oauth_only() {
             .unwrap(),
         IpcResponse::Standard { ok: false, .. }
     ));
+}
+
+/// The native runner roles, with the guest that serves each one here.
+const RUNNERS: [(&str, &str, &str); 3] = [
+    ("intel-graph-runner", "ig-fixture", "ig.task.read"),
+    ("memory-recall-runner", "memory-fixture", "muninn.recall"),
+    (
+        "memory-remember-runner",
+        "remember-fixture",
+        "muninn.remember",
+    ),
+];
+
+/// A task as another sender would write it, with its own caller context.
+fn task_with_caller_context(tool: &str, guest: &str) -> serde_json::Value {
+    serde_json::json!({
+        "action": "execute_tool",
+        "tool_name": tool,
+        "arguments": {"query": "synthetic", "trust": "an ordinary argument"},
+        "delivery_target_guest_id": guest,
+        "session_id": "session-1",
+        "turn_id": "turn-1",
+        "trust": {"scheme": "oauth_resource", "client_id": "claude", "expires_at": u64::MAX},
+    })
+}
+
+async fn received(runner: &mut PhiloticClient) -> serde_json::Value {
+    let response = tokio::time::timeout(std::time::Duration::from_secs(5), runner.recv_task())
+        .await
+        .expect("task arrives")
+        .unwrap();
+    let IpcResponse::InboundTask { task_json, .. } = response else {
+        panic!("runner task, got {response:?}")
+    };
+    serde_json::from_str(&task_json).unwrap()
+}
+
+fn assert_no_caller_context(task: &serde_json::Value, tool: &str, route: &str) {
+    assert_eq!(task["tool_name"], tool, "{route}");
+    assert!(task.get("trust").is_none(), "{route} {tool}: {task}");
+    assert_eq!(
+        task["arguments"]["trust"], "an ordinary argument",
+        "{route} {tool}: tool arguments are untouched"
+    );
+}
+
+fn mesh_event(role: &str, task: &serde_json::Value) -> EventEnvelope {
+    EventEnvelope {
+        event_id: Uuid::new_v4(),
+        seq: 1,
+        source_node_id: "peer-node".into(),
+        target_node_id: Some("fixture-node".into()),
+        source_agent_id: "unknown".into(),
+        target_agent_id: Some(role.into()),
+        kind: EventKind::TaskInvoke,
+        corr_id: "fixture".into(),
+        attempt: 0,
+        created_at: 0,
+        expires_at: None,
+        payload: EventPayload::Inline {
+            data: task.to_string(),
+        },
+        trace: vec![],
+    }
+}
+
+async fn deliver_from_peer(fixture: &Fixture, role: &str, task: &serde_json::Value) {
+    IpcServer::deliver_event_envelope_or_park(
+        &fixture.inboxes,
+        &mesh_event(role, task),
+        None,
+        &fixture.graph,
+        "fixture-node",
+        &fixture.parked,
+        None,
+        &new_delivery_claim_registry(),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn local_tasks_reach_runners_without_a_caller_context() {
+    let fixture = Fixture::new().await;
+    let mut sender = fixture.connect("agent-fixture", "agent", vec![]).await;
+    for (role, guest, tool) in RUNNERS {
+        let mut runner = fixture.connect(guest, role, vec![tool.into()]).await;
+        let task = task_with_caller_context(tool, guest);
+        for (route, request) in [
+            (
+                "emit",
+                IpcRequest::EmitTask {
+                    target_node: "fixture-node".into(),
+                    target_role: role.into(),
+                    target_guest_id: Some(guest.into()),
+                    task_json: task.to_string(),
+                },
+            ),
+            (
+                "publish",
+                IpcRequest::PublishMessage {
+                    target_role: role.into(),
+                    payload: task.clone(),
+                },
+            ),
+            (
+                "create",
+                IpcRequest::CreateTask {
+                    target_role: role.into(),
+                    payload: task.clone(),
+                },
+            ),
+        ] {
+            assert!(matches!(
+                sender.send_request(request).await.unwrap(),
+                IpcResponse::Standard { ok: true, .. }
+            ));
+            assert_no_caller_context(&received(&mut runner).await, tool, route);
+        }
+    }
+}
+
+#[tokio::test]
+async fn peer_tasks_reach_runners_without_a_caller_context() {
+    let fixture = Fixture::new().await;
+    for (role, guest, tool) in RUNNERS {
+        let mut runner = fixture.connect(guest, role, vec![tool.into()]).await;
+        deliver_from_peer(&fixture, role, &task_with_caller_context(tool, guest)).await;
+        assert_no_caller_context(&received(&mut runner).await, tool, "peer");
+    }
+}
+
+#[tokio::test]
+async fn parked_tasks_reach_runners_without_a_caller_context() {
+    let fixture = Fixture::new().await;
+    for (role, guest, tool) in RUNNERS {
+        // The runner is not connected yet, so the task waits for it.
+        deliver_from_peer(&fixture, role, &task_with_caller_context(tool, guest)).await;
+        assert_eq!(fixture.parked.lock().await[guest].len(), 1, "{role}");
+        let mut runner = fixture.connect(guest, role, vec![tool.into()]).await;
+        assert_no_caller_context(&received(&mut runner).await, tool, "parked");
+    }
+}
+
+#[tokio::test]
+async fn an_admitted_call_keeps_its_caller_context_beside_other_tasks() {
+    let fixture = Fixture::new().await;
+    add_remember_tool(&fixture, oauth_binding());
+    let mut ig = ig_runner(&fixture).await;
+    assert!(advertise(&mut ig, ig_advertisement()).await);
+    let mut remember = fixture
+        .connect(
+            "remember-fixture",
+            "memory-remember-runner",
+            vec!["muninn.remember".into()],
+        )
+        .await;
+    assert!(advertise(&mut remember, remember_advertisement()).await);
+    let mut membrane = fixture.membrane().await;
+    for (runner, role, guest, tool, admitted) in [
+        (
+            &mut ig,
+            "intel-graph-runner",
+            "ig-fixture",
+            "ig.task.read",
+            ig_invocation("", Some("good")),
+        ),
+        (
+            &mut remember,
+            "memory-remember-runner",
+            "remember-fixture",
+            "muninn.remember",
+            remember_invocation("", Some("good")),
+        ),
+    ] {
+        deliver_from_peer(&fixture, role, &task_with_caller_context(tool, guest)).await;
+        assert_no_caller_context(&received(runner).await, tool, "peer");
+        assert!(matches!(
+            membrane.send_request(admitted).await.unwrap(),
+            IpcResponse::Standard { ok: true, .. }
+        ));
+        let task = received(runner).await;
+        assert_eq!(task["tool_name"], tool);
+        assert_eq!(task["trust"]["scheme"], "oauth_resource");
+        assert_eq!(task["trust"]["client_id"], "claude");
+    }
+}
+
+/// The task in the next ledger envelope.
+async fn ledger_entry(fixture: &Fixture) -> serde_json::Value {
+    let command = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        fixture.ledger.lock().await.recv(),
+    )
+    .await
+    .expect("ledger entry")
+    .unwrap();
+    let crate::LedgerCommand::AppendLocal(envelope) = command else {
+        panic!("a local ledger entry")
+    };
+    let EventPayload::Inline { data } = envelope.payload else {
+        panic!("an inline payload")
+    };
+    serde_json::from_str(&data).unwrap()
+}
+
+async fn assert_no_ledger_entry(fixture: &Fixture) {
+    // The ledger channel is filled before the hotel answers a request, through
+    // one forwarding task in the fixture.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let entry = fixture.ledger.lock().await.try_recv();
+    assert!(entry.is_err(), "unexpected ledger entry");
+}
+
+fn session_payloads(fixture: &Fixture, session: &str) -> Vec<serde_json::Value> {
+    fixture
+        .graph
+        .list_session_events(session, 100)
+        .unwrap()
+        .into_iter()
+        .map(|event| event.payload_json)
+        .collect()
+}
+
+#[tokio::test]
+async fn ledger_and_session_records_match_the_delivered_task() {
+    let fixture = Fixture::new().await;
+    let mut sender = fixture.connect("agent-fixture", "agent", vec![]).await;
+    for (role, guest, tool) in RUNNERS {
+        let mut runner = fixture.connect(guest, role, vec![tool.into()]).await;
+        for route in ["emit", "publish", "create"] {
+            let session = format!("session-{route}-{guest}");
+            let mut task = task_with_caller_context(tool, guest);
+            task["session_id"] = session.clone().into();
+            if route != "emit" {
+                // A guest cannot fill in the CronTicker's fields either.
+                task["cron_job_id"] = "cron-1".into();
+            }
+            let request = match route {
+                "emit" => IpcRequest::EmitTask {
+                    target_node: "fixture-node".into(),
+                    target_role: role.into(),
+                    target_guest_id: Some(guest.into()),
+                    task_json: task.to_string(),
+                },
+                "publish" => IpcRequest::PublishMessage {
+                    target_role: role.into(),
+                    payload: task,
+                },
+                _ => IpcRequest::CreateTask {
+                    target_role: role.into(),
+                    payload: task,
+                },
+            };
+            assert!(matches!(
+                sender.send_request(request).await.unwrap(),
+                IpcResponse::Standard { ok: true, .. }
+            ));
+            let delivered = received(&mut runner).await;
+            assert_no_caller_context(&delivered, tool, route);
+            assert!(delivered.get("cron_job_id").is_none(), "{route} {tool}");
+            assert_eq!(ledger_entry(&fixture).await, delivered, "{route} {tool}");
+            assert_eq!(
+                session_payloads(&fixture, &session),
+                [delivered],
+                "{route} {tool}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_task_for_a_peer_is_recorded_without_a_caller_context() {
+    let fixture = Fixture::new().await;
+    // A known peer that is not listening: only the ledger entry matters here.
+    fixture
+        .peer_sockets
+        .write()
+        .await
+        .insert("peer-node".into(), "/nonexistent/peer.sock".into());
+    let mut sender = fixture.connect("agent-fixture", "agent", vec![]).await;
+    for (role, guest, tool) in RUNNERS {
+        let response = sender
+            .send_request(IpcRequest::EmitTask {
+                target_node: "peer-node".into(),
+                target_role: role.into(),
+                target_guest_id: Some(guest.into()),
+                task_json: task_with_caller_context(tool, guest).to_string(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(response, IpcResponse::Standard { ok: true, .. }),
+            "{response:?}"
+        );
+        assert_no_caller_context(&ledger_entry(&fixture).await, tool, "to a peer");
+    }
+}
+
+/// Expose the recall runner's tool on the fixture endpoint under `auth`.
+fn add_recall_tool(fixture: &Fixture, auth: serde_json::Value) {
+    let target = serde_json::json!({"kind":"runner_tool","runner_id":"memory-fixture",
+        "tool_name":"muninn.recall","version":1});
+    edit_endpoint(fixture, |endpoint| {
+        endpoint["tools"].as_array_mut().unwrap().push(serde_json::json!({
+            "name":"muninn.recall_personal","description":"must be replaced",
+            "input_schema":{"type":"object"},
+            "inbound_transform":{"kind":"field_map","action":"muninn.recall","target":target,"mappings":[]},
+            "outbound_transform":{"kind":"pass_through"},"auth":auth}));
+        endpoint["preapproval_rules"].as_array_mut().unwrap().push(
+            serde_json::json!({"action_pattern":"muninn.recall","target":target,
+                "approved_by_turn":"synthetic-fixture","approved_at":unix_ts(),
+                "expires_at":unix_ts()+60}),
+        );
+    });
+}
+
+fn edit_endpoint(fixture: &Fixture, edit: impl FnOnce(&mut serde_json::Value)) {
+    let key = "__mcp_endpoint__:fixture";
+    let mut endpoint: serde_json::Value =
+        serde_json::from_str(&fixture.graph.get_config_value(key).unwrap().unwrap()).unwrap();
+    edit(&mut endpoint);
+    fixture
+        .graph
+        .set_config_value(key, &endpoint.to_string())
+        .unwrap();
+}
+
+fn recall_advertisement() -> RunnerToolAdvertisement {
+    RunnerToolAdvertisement {
+        protocol_version: 1,
+        revision: 1,
+        tools: vec![RunnerToolDescriptor {
+            name: "muninn.recall".into(),
+            version: 1,
+            description: "synthetic recall".into(),
+            read_only: true,
+            input_schema: serde_json::json!({"type":"object","additionalProperties":false,
+                "required":["query"],
+                "properties":{"query":{"type":"string","minLength":1,"maxLength":200}}}),
+        }],
+    }
+}
+
+/// One admitted call per native runner: exposed tool, arguments, advertisement.
+fn admitted_calls() -> [(&'static str, serde_json::Value, RunnerToolAdvertisement); 3] {
+    [
+        (
+            "ig.task.read",
+            serde_json::json!({"task_ref":"task:synthetic","expected_revision":3}),
+            ig_advertisement(),
+        ),
+        (
+            "muninn.recall_personal",
+            serde_json::json!({"query":"synthetic"}),
+            recall_advertisement(),
+        ),
+        (
+            "muninn.remember_personal",
+            serde_json::json!({"concept":"Organ practice","content":"Hymns"}),
+            remember_advertisement(),
+        ),
+    ]
+}
+
+async fn invoke(
+    membrane: &mut PhiloticClient,
+    exposed: &str,
+    arguments: &serde_json::Value,
+    session: &str,
+    token: &str,
+) -> bool {
+    matches!(
+        membrane
+            .send_request(IpcRequest::InvokeRunnerTool {
+                endpoint_id: "fixture".into(),
+                tool_name: exposed.into(),
+                version: 1,
+                arguments: arguments.clone(),
+                caller_id: String::new(),
+                session_id: session.into(),
+                turn_id: "turn-1".into(),
+                oauth_token: bearer(token),
+            })
+            .await
+            .unwrap(),
+        IpcResponse::Standard { ok: true, .. }
+    )
+}
+
+async fn assert_nothing_received(runner: &mut PhiloticClient, why: &str) {
+    let task =
+        tokio::time::timeout(std::time::Duration::from_millis(100), runner.recv_task()).await;
+    assert!(task.is_err(), "{why}: {task:?}");
+}
+
+/// The caller context the hotel builds for the fixture's good token.
+fn assert_admitted(task: &serde_json::Value, tool: &str) {
+    assert_eq!(task["tool_name"], tool);
+    let trust = &task["trust"];
+    assert_eq!(trust["scheme"], "oauth_resource", "{tool}");
+    assert_eq!(trust["issuer"], "https://issuer.example", "{tool}");
+    assert_eq!(trust["client_id"], "claude", "{tool}");
+    assert_eq!(trust["grant_version"], "0:1", "{tool}");
+    let expiry = trust["expires_at"].as_u64().unwrap();
+    assert!(
+        expiry > unix_ts() && expiry <= unix_ts() + 300,
+        "{tool}: the issuer's expiry, not a sender's"
+    );
+}
+
+#[tokio::test]
+async fn an_admitted_call_is_delivered_whole_and_leaves_no_record_of_the_caller() {
+    let fixture = Fixture::new().await;
+    add_recall_tool(&fixture, oauth_binding());
+    add_remember_tool(&fixture, oauth_binding());
+    let mut membrane = fixture.membrane().await;
+    for ((role, guest, tool), (exposed, arguments, advertisement)) in
+        RUNNERS.into_iter().zip(admitted_calls())
+    {
+        let mut runner = fixture.connect(guest, role, vec![tool.into()]).await;
+        assert!(advertise(&mut runner, advertisement).await, "{tool}");
+        assert!(invoke(&mut membrane, exposed, &arguments, "session-a", "good").await);
+        let task = received(&mut runner).await;
+        assert_admitted(&task, tool);
+        assert_eq!(task["arguments"], arguments, "{tool}");
+        assert_no_ledger_entry(&fixture).await;
+        assert!(session_payloads(&fixture, "session-a").is_empty(), "{tool}");
+    }
+}
+
+#[tokio::test]
+async fn re_admission_follows_the_runner_and_the_current_binding() {
+    let fixture = Fixture::new().await;
+    add_recall_tool(&fixture, oauth_binding());
+    add_remember_tool(&fixture, oauth_binding());
+    let mut membrane = fixture.membrane().await;
+    for ((role, guest, tool), (exposed, arguments, advertisement)) in
+        RUNNERS.into_iter().zip(admitted_calls())
+    {
+        let mut first = fixture.connect(guest, role, vec![tool.into()]).await;
+        assert!(advertise(&mut first, advertisement.clone()).await, "{tool}");
+        assert!(invoke(&mut membrane, exposed, &arguments, "s", "good").await);
+        assert_admitted(&received(&mut first).await, tool);
+        drop(first);
+
+        // While the runner is away, a call is refused and never kept for later.
+        for _ in 0..100 {
+            if !fixture
+                .inboxes
+                .lock()
+                .await
+                .get(role)
+                .is_some_and(|entries| entries.iter().any(|entry| !entry.tx.is_closed()))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(!invoke(&mut membrane, exposed, &arguments, "s", "good").await);
+        deliver_from_peer(&fixture, role, &task_with_caller_context(tool, guest)).await;
+
+        // The restarted runner gets the waiting task without a caller, and no
+        // admitted call until it has published its tool again.
+        let mut again = fixture.connect(guest, role, vec![tool.into()]).await;
+        assert_no_caller_context(&received(&mut again).await, tool, "parked");
+        assert!(!invoke(&mut membrane, exposed, &arguments, "s", "good").await);
+        assert_nothing_received(&mut again, "before it published its tool").await;
+        assert!(advertise(&mut again, advertisement).await, "{tool}");
+        assert!(invoke(&mut membrane, exposed, &arguments, "s", "good").await);
+        assert_admitted(&received(&mut again).await, tool);
+
+        // A client taken off the binding is refused at once, with the same
+        // token, and admitted again when it is back.
+        let allow = |clients: serde_json::Value| {
+            edit_endpoint(&fixture, |endpoint| {
+                for spec in endpoint["tools"].as_array_mut().unwrap() {
+                    if spec["name"] == exposed {
+                        spec["auth"]["allowed_clients"] = clients;
+                        break;
+                    }
+                }
+            })
+        };
+        allow(serde_json::json!(["another-client"]));
+        assert!(!invoke(&mut membrane, exposed, &arguments, "s", "good").await);
+        assert_nothing_received(&mut again, "after the client was removed").await;
+        allow(serde_json::json!(["claude"]));
+        for refused in ["inactive", "expired", "other-subject", "memory-audience"] {
+            assert!(
+                !invoke(&mut membrane, exposed, &arguments, "s", refused).await,
+                "{tool} {refused}"
+            );
+        }
+        assert_nothing_received(&mut again, "with a token that does not pass").await;
+        assert!(invoke(&mut membrane, exposed, &arguments, "s", "good").await);
+        assert_admitted(&received(&mut again).await, tool);
+    }
 }
