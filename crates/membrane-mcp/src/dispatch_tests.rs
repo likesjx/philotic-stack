@@ -1168,6 +1168,14 @@ async fn native_admission_unavailable_logs_safe_correlated_event() {
         .with_ansi(false)
         .with_writer(move || Capture(writer.clone()))
         .finish();
+    // Tests run in parallel. Without a process-wide subscriber, another test
+    // that is first to reach a log line caches it as disabled for everyone, and
+    // this test then captures nothing.
+    let _ = tracing::subscriber::set_global_default(
+        tracing_subscriber::fmt()
+            .with_writer(std::io::sink)
+            .finish(),
+    );
     let _subscriber = tracing::subscriber::set_default(subscriber);
     let dir = tempfile::tempdir().unwrap();
     let config = dir.path().join("ingress.json");
