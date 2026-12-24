@@ -3,7 +3,7 @@ title: Release Runbook
 doc_type: process
 domain: deployment-distribution
 status: active
-last_updated: 2026-10-07
+last_updated: 2026-12-23
 related_docs:
 - ../architecture/RELEASE_TRAIN_PROPOSAL.md
 - WORKFLOW.md
@@ -265,11 +265,11 @@ bumped.
 
 ## Desktop UI
 
-`philotic-web` embeds the private `jaredlikes-desktop` UI. If the
-`DESKTOP_REPO_TOKEN` secret exists, the release job copies that repo's committed
-`dist/` into `crates/philotic-web/ui-dist`, the same way `build-linux` does.
-Otherwise the release ships the placeholder UI. Never set
-`PHILOTIC_DESKTOP_DIR` in CI: it makes `build.rs` run the broken npm build.
+CI and release builds use only this repository, so `philotic-web` ships with the
+placeholder UI that its `build.rs` writes. The management UI is embedded only in
+a local build that has the desktop repo next to this one or named in
+`PHILOTIC_DESKTOP_DIR`. Installing a release over such a build replaces its UI
+with the placeholder. Never set `PHILOTIC_DESKTOP_DIR` in CI.
 
 ## History
 
