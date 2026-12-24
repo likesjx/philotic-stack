@@ -56,6 +56,9 @@ pub struct DatasourceTask {
     /// OAuth resource principal). Read from the task's top level only and
     /// never from `arguments`, so a caller cannot supply or forge it.
     pub trust: Option<Value>,
+    /// The Hotel's correlation id for this call, top level only. Lets a
+    /// runner's audit line be matched to the Hotel's own.
+    pub turn_id: Option<String>,
 }
 
 impl DatasourceTask {
@@ -97,6 +100,10 @@ impl DatasourceTask {
                 .cloned()
                 .unwrap_or_else(|| serde_json::json!({})),
             trust: task.get("trust").filter(|value| value.is_object()).cloned(),
+            turn_id: task
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_string),
         })
     }
 

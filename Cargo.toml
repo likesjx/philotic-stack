@@ -36,6 +36,7 @@ members = [
     "crates/heal-dispatcher",
     "crates/decisions-client",
     "crates/exec-guard",
+    "crates/memgraph-runner",
     "crates/memory-recall-runner",
     "crates/prompt-guard",
 ]

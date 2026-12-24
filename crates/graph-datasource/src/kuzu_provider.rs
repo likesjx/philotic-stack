@@ -215,6 +215,7 @@ mod tests {
             parameters: json!({}),
             identity: json!({"agent_id": "test"}),
             trust: None,
+            turn_id: None,
         };
         match provider.invoke(&task).await? {
             ProviderOutput::ResultSet(value) => Ok(value),
