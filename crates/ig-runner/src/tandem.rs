@@ -6,7 +6,7 @@
 //! successful answer is
 //!
 //! ```json
-//! {"id": "task:x", "revision": 3, "status": "open",
+//! {"id": "task:x", "revision": 3, "status": "in_progress",
 //!  "provenance": {"store": "beacon", "graph_id": "...", "namespace": "...",
 //!                 "authority_revision": 2}}
 //! ```
@@ -88,6 +88,9 @@ pub fn descriptor() -> RunnerToolDescriptor {
 /// The controller's own configuration: which resource it serves, for which
 /// issuer, from which graph, and which store runner it asks. Nothing here can
 /// come from a caller.
+///
+/// The operator writes it as `root` and puts a new version in place with a
+/// rename. It is read once, when the runner starts.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerBinding {
@@ -116,8 +119,10 @@ fn https_parts(url: &str) -> Option<(&str, &str)> {
 }
 
 impl ControllerBinding {
-    pub fn load(path: &Path) -> Result<Self> {
-        let raw = protected_file::read(path, Access::Config).context("controller binding")?;
+    /// `publisher` is the user who may write it: `root`, outside tests.
+    pub fn load(path: &Path, publisher: u32) -> Result<Self> {
+        let raw = protected_file::read(path, Access::Published { by: publisher })
+            .context("controller binding")?;
         let binding: Self = serde_json::from_str(&raw).context("parse controller binding")?;
         binding.store.validate()?;
         ensure!(

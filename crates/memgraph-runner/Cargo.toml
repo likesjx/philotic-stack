@@ -12,6 +12,7 @@ name = "memgraph-runner"
 path = "src/main.rs"
 
 [dependencies]
+ansible-mesh-core = { path = "../ansible-mesh-core" }
 anyhow = "1.0"
 async-trait = "0.1"
 blake3 = "1"
@@ -25,9 +26,10 @@ tracing-subscriber = "0.3"
 
 [dev-dependencies]
 datasource = { path = "../datasource", features = ["test-support"] }
-ansible-mesh-core = { path = "../ansible-mesh-core" }
 philotic-client = { path = "../philotic-client" }
+rcgen = "0.13"
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 uuid = { version = "1", features = ["v4"] }
 
 # Clippy ratchet: this crate is warning-free and must stay that way.

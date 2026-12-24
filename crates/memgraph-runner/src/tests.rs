@@ -1,4 +1,5 @@
 use super::*;
+use datasource::protected_file::my_uid;
 use datasource::task_dao::STORE;
 use datasource::task_dao::synthetic::{self, CONTROLLER, HOTEL};
 use serde_json::{Value, json};
@@ -31,7 +32,7 @@ impl TaskStore for FakeStore {
         Ok(match id {
             "task:a" => TaskOutcome::Found {
                 revision: 2,
-                status: "open".into(),
+                status: TaskLifecycle::Pending,
             },
             _ => TaskOutcome::Missing,
         })
@@ -181,7 +182,7 @@ fn the_binding_names_the_store_this_runner_and_its_controller() {
         edit(&mut raw);
         std::fs::write(&path, raw.to_string()).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
-        DaoBinding::load(&path)
+        DaoBinding::load(&path, my_uid())
     };
     let good = load(|_| {}, 0o644).unwrap();
     assert!(Link::new(good.runner, &[2; 32], good.controller).is_ok());

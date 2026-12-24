@@ -1250,6 +1250,7 @@ dependencies = [
 name = "datasource"
 version = "0.1.0"
 dependencies = [
+ "ansible-mesh-core",
  "anyhow",
  "async-trait",
  "blake3",
@@ -2419,6 +2420,7 @@ dependencies = [
 name = "ig-runner"
 version = "0.1.0"
 dependencies = [
+ "ansible-mesh-core",
  "anyhow",
  "async-trait",
  "blake3",
@@ -2968,10 +2970,12 @@ dependencies = [
  "datasource",
  "neo4rs",
  "philotic-client",
+ "rcgen",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tracing",
  "tracing-subscriber",
  "uuid",

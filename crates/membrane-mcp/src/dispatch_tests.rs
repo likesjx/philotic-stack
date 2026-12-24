@@ -1471,7 +1471,7 @@ fn ig_tool_v3() -> McpToolSpec {
 
 #[tokio::test]
 async fn ig_task_read_v3_is_served_only_where_an_endpoint_binds_it() {
-    let answer = json!({"id":"task:x","revision":1,"status":"open",
+    let answer = json!({"id":"task:x","revision":1,"status":"in_progress",
         "provenance":{"store":"beacon","graph_id":"g","namespace":"n","authority_revision":1}});
     for (tool, bearer, served) in [
         (ig_tool_v3(), "Bearer good-v3", true),

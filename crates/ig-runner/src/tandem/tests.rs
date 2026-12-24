@@ -1,8 +1,10 @@
 use super::*;
+use ansible_mesh_core::task_lifecycle::TaskLifecycle;
+use datasource::protected_file::my_uid;
 use datasource::task_dao::STORE;
 use datasource::task_dao::synthetic::{self, CONTROLLER};
 use std::cell::RefCell;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,7 +51,7 @@ pub(super) fn store() -> StoreBinding {
 fn open_task() -> TaskOutcome {
     TaskOutcome::Found {
         revision: 3,
-        status: "open".into(),
+        status: TaskLifecycle::InProgress,
     }
 }
 
@@ -102,14 +104,14 @@ impl Fixture {
 }
 
 fn fixture_with(
-    grants: Value,
+    set_value: Value,
     answer: impl Fn(&ReadRequest) -> Result<ReadReply> + Send + Sync + 'static,
 ) -> Fixture {
     let (dir, path) = closed_dir();
     let set = path.join("grants.json");
-    private(&set, &grants.to_string());
+    private(&set, &set_value.to_string());
     let state = path.join("state.json");
-    private(&state, r#"{"generation": 0, "digest": "", "entries": {}}"#);
+    grants::start(&state, 0).unwrap();
     let dao = Arc::new(FakeDao {
         reads: AtomicU64::new(0),
         answer: Box::new(answer),
@@ -119,7 +121,7 @@ fn fixture_with(
         issuer: ISSUER.into(),
         store: store(),
         link: synthetic::links().0,
-        grants: Grants::new(set.clone(), state),
+        grants: Grants::new(set.clone(), my_uid(), &state).unwrap(),
         dao: dao.clone(),
         clock,
     };
@@ -140,7 +142,7 @@ async fn an_answer_names_the_store_it_came_from() {
     let f = fixture(grants(|_| {}));
     assert_eq!(
         f.ask(|_| {}).await.unwrap(),
-        json!({"id": "task:alpha", "revision": 3, "status": "open", "provenance": {
+        json!({"id": "task:alpha", "revision": 3, "status": "in_progress", "provenance": {
             "store": "beacon", "graph_id": "synthetic:TEST", "namespace": "synthetic:v0",
             "authority_revision": 5}})
     );
@@ -243,7 +245,7 @@ async fn a_reply_that_does_not_match_is_withheld() {
     for forge in forged {
         let f = fixture_with(grants(|_| {}), move |request| Ok(forge(request)));
         let err = format!("{:#}", f.ask(|_| {}).await.unwrap_err());
-        for hidden in ["task:", "open", "synthetic"] {
+        for hidden in ["task:", "in_progress", "synthetic"] {
             assert!(!err.contains(hidden), "{err}");
         }
     }
@@ -308,7 +310,7 @@ async fn a_caller_that_expires_during_the_read_gets_nothing() {
 async fn a_revision_conflict_also_names_its_store() {
     let f = fixture(grants(|_| {}));
     let ask = |expected: u64| f.ask(move |p| p["arguments"]["expected_revision"] = json!(expected));
-    assert_eq!(ask(3).await.unwrap()["status"], "open");
+    assert_eq!(ask(3).await.unwrap()["status"], "in_progress");
     let conflict = ask(2).await.unwrap();
     assert_eq!(conflict["error"], REVISION_CONFLICT);
     assert_eq!(conflict["current_revision"], 3);
@@ -339,7 +341,7 @@ fn the_controller_binding_must_name_the_canonical_resource_and_issuer() {
                 "public_key": synthetic::public_key(2)}});
         edit(&mut binding);
         private(&path, &binding.to_string());
-        ControllerBinding::load(&path)
+        ControllerBinding::load(&path, my_uid())
     };
     let binding = load(RESOURCE, ISSUER, |_| {}).unwrap();
     assert!(load(RESOURCE, "https://issuer.example:8443", |_| {}).is_ok());
@@ -372,7 +374,7 @@ fn the_controller_binding_must_name_the_canonical_resource_and_issuer() {
     // The runner signs with its own key, from a file nobody else can read.
     let key = path.with_file_name("key");
     let start = || {
-        let grants = Grants::new("/nonexistent".into(), "/nonexistent".into());
+        let grants = Grants::new("/nonexistent".into(), my_uid(), &key).unwrap();
         TandemReadProvider::new(binding.clone(), &key, grants, Arc::new(HotelTaskDao))
     };
     private(&key, &"01".repeat(32));
@@ -383,10 +385,7 @@ fn the_controller_binding_must_name_the_canonical_resource_and_issuer() {
     assert!(start().is_err());
     private(&key, &"01".repeat(32));
     std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o640)).unwrap();
-    let open_to_root_group = start().is_ok();
-    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(start().is_err());
-    assert!(!open_to_root_group || std::fs::metadata(&key).unwrap().uid() == 0);
+    assert!(start().is_err(), "open to a group");
 }
 
 /// Everything the runner logs while `run` is polled. These tests run on one

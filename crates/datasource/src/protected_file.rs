@@ -1,54 +1,93 @@
-//! Opens a runner's own configuration and credential files.
+//! Opens a runner's own configuration, credential and state files.
 //!
 //! A path is walked from `/` one directory at a time without following a
-//! symlink, and every check is made on the opened file, not on its name:
+//! symlink, and every check is made on the opened file, not on its name.
 //!
-//! - every directory on the way belongs to root or to this process's user, and
-//!   nobody else can write to it. A sticky directory such as `/tmp` may be on
-//!   the way, but never directly holds the file;
-//! - the file is a regular file with one name, belongs to root or to this
-//!   user, and nobody else can write to it;
-//! - a secret is also closed to readers: only its owner may read it, or, when
-//!   root owns it, this process's own group.
+//! - [`Access::Published`] is what somebody else decides for this runner: its
+//!   configuration and its grants. The file and every directory on the way
+//!   belong to the publisher or to root, so the runner cannot change what it
+//!   is told, not even by renaming a directory.
+//! - [`Access::Secret`] is the runner's own: its signing key, its password and
+//!   its state. The file belongs to this process's user and is closed to
+//!   everybody else, its group included. The directories on the way belong to
+//!   this user or to root.
 //!
-//! Publish a new version by writing a second file and renaming it over the
-//! first. A reader then sees the old version or the new one, never a mix. A
-//! file that changes while it is being read is refused.
+//! In both cases nobody else can write on the way, the file is a regular file
+//! with one name, and a file that changes while it is being read is refused. A
+//! sticky directory such as `/tmp` may be on the way, but never directly holds
+//! the file.
+//!
+//! [`OwnDir`] is the writing side. It holds a lock on the directory, so there
+//! is one writer, and it replaces a file in one step: a reader sees the old
+//! version or the new one, never a mix.
 
 use anyhow::{Context, Result, bail, ensure};
-use std::ffi::CString;
+use std::ffi::{CString, OsStr};
 use std::fs::{File, Metadata};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path};
 
 const MAX_BYTES: u64 = 1 << 20;
 
+/// The publisher a runner trusts in production.
+pub const ROOT: u32 = 0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Others may read it, never write it.
-    Config,
-    /// Nobody else may read it.
+    /// Written by this user. Others may read it, never write it.
+    Published { by: u32 },
+    /// Written by this process's own user. Nobody else may read it.
     Secret,
 }
 
-fn me() -> (u32, u32) {
-    // SAFETY: both calls only read the process's credentials and cannot fail.
-    unsafe { (libc::geteuid(), libc::getegid()) }
+impl Access {
+    fn owner(self) -> u32 {
+        match self {
+            Self::Published { by } => by,
+            Self::Secret => my_uid(),
+        }
+    }
+
+    fn mode(self) -> libc::mode_t {
+        match self {
+            Self::Published { .. } => 0o644,
+            Self::Secret => 0o600,
+        }
+    }
 }
 
-fn open_at(dir: Option<&File>, name: &std::ffi::OsStr, flags: i32) -> Result<File> {
-    let name = CString::new(name.as_bytes()).context("path has a NUL byte")?;
+/// The user this process acts as.
+pub fn my_uid() -> u32 {
+    // SAFETY: only reads the process's credentials and cannot fail.
+    unsafe { libc::geteuid() }
+}
+
+fn c_name(name: &OsStr) -> Result<CString> {
+    CString::new(name.as_bytes()).context("path has a NUL byte")
+}
+
+fn done(result: libc::c_int) -> std::io::Result<()> {
+    if result < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn open_at(dir: Option<&File>, name: &OsStr, flags: i32) -> Result<File> {
+    let name = c_name(name)?;
     let at = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
     // SAFETY: `name` is a valid C string and `at` an open descriptor for the
     // length of the call. A non-negative result is a new descriptor we own.
+    // The mode is read only when the call creates a file.
     let fd = unsafe {
         libc::openat(
             at,
             name.as_ptr(),
-            flags | libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
         )
     };
     if fd < 0 {
@@ -58,9 +97,9 @@ fn open_at(dir: Option<&File>, name: &std::ffi::OsStr, flags: i32) -> Result<Fil
     Ok(unsafe { File::from_raw_fd(fd) })
 }
 
-fn check_dir(meta: &Metadata, uid: u32, holds_file: bool) -> Result<()> {
+fn check_dir(meta: &Metadata, owner: u32, holds_file: bool) -> Result<()> {
     ensure!(
-        [0, uid].contains(&meta.uid()),
+        [ROOT, owner].contains(&meta.uid()),
         "a directory on the path belongs to another user"
     );
     let sticky = meta.mode() & 0o1000 != 0;
@@ -71,27 +110,24 @@ fn check_dir(meta: &Metadata, uid: u32, holds_file: bool) -> Result<()> {
     Ok(())
 }
 
-fn check_file(meta: &Metadata, access: Access, uid: u32, gid: u32) -> Result<()> {
+fn check_file(meta: &Metadata, access: Access, owner: u32) -> Result<()> {
     ensure!(meta.is_file(), "not a regular file");
     ensure!(meta.nlink() == 1, "file has more than one name");
-    ensure!(
-        [0, uid].contains(&meta.uid()),
-        "file belongs to another user"
-    );
+    ensure!(meta.uid() == owner, "file belongs to another user");
     ensure!(meta.mode() & 0o022 == 0, "file can be changed by others");
-    if access == Access::Secret {
-        let group_reads = meta.uid() == 0 && meta.gid() == gid;
-        let closed = if group_reads { 0o037 } else { 0o077 };
-        ensure!(meta.mode() & closed == 0, "secret file is open to others");
-    }
+    ensure!(
+        access != Access::Secret || meta.mode() & 0o077 == 0,
+        "secret file is open to others"
+    );
     ensure!(meta.len() <= MAX_BYTES, "file is too large");
     Ok(())
 }
 
-/// The directory that holds `path`, checked all the way down from `/`.
-fn open_parent(path: &Path, uid: u32) -> Result<File> {
+/// The directory that holds `path`, checked all the way down from `/`, and the
+/// file's name in it.
+fn open_parent(path: &Path, owner: u32) -> Result<(File, &OsStr)> {
     ensure!(path.is_absolute(), "path must be absolute");
-    ensure!(path.file_name().is_some(), "path must name a file");
+    let file_name = path.file_name().context("path must name a file")?;
     let mut names = Vec::new();
     for part in path.parent().into_iter().flat_map(Path::components) {
         match part {
@@ -100,23 +136,20 @@ fn open_parent(path: &Path, uid: u32) -> Result<File> {
             _ => bail!("path must not contain '..'"),
         }
     }
-    let mut dir = open_at(None, "/".as_ref(), libc::O_DIRECTORY)?;
-    check_dir(&dir.metadata()?, uid, names.is_empty())?;
+    let mut dir = open_at(None, "/".as_ref(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    check_dir(&dir.metadata()?, owner, names.is_empty())?;
     for (index, name) in names.iter().enumerate() {
-        dir = open_at(Some(&dir), name, libc::O_DIRECTORY)?;
-        check_dir(&dir.metadata()?, uid, index + 1 == names.len())?;
+        dir = open_at(Some(&dir), name, libc::O_RDONLY | libc::O_DIRECTORY)?;
+        check_dir(&dir.metadata()?, owner, index + 1 == names.len())?;
     }
-    Ok(dir)
+    Ok((dir, file_name))
 }
 
-pub fn read(path: &Path, access: Access) -> Result<String> {
-    let (uid, gid) = me();
-    let dir = open_parent(path, uid)?;
-    let name = path.file_name().context("path must name a file")?;
+fn read_in(dir: &File, name: &OsStr, access: Access) -> Result<String> {
     // Non-blocking, so a pipe in the file's place cannot hang the runner.
-    let mut file = open_at(Some(&dir), name, libc::O_NONBLOCK)?;
+    let mut file = open_at(Some(dir), name, libc::O_RDONLY | libc::O_NONBLOCK)?;
     let before = file.metadata()?;
-    check_file(&before, access, uid, gid)?;
+    check_file(&before, access, access.owner())?;
     let mut text = String::new();
     (&mut file)
         .take(MAX_BYTES + 1)
@@ -124,15 +157,9 @@ pub fn read(path: &Path, access: Access) -> Result<String> {
         // No detail: it could describe the content.
         .map_err(|_| anyhow::anyhow!("file could not be read as text"))?;
     let after = file.metadata()?;
-    let stamp = |m: &Metadata| {
-        (
-            m.len(),
-            m.mtime(),
-            m.mtime_nsec(),
-            m.ctime(),
-            m.ctime_nsec(),
-        )
-    };
+    // No change time: a rename over this name also counts as a change there,
+    // and the opened version is still whole.
+    let stamp = |m: &Metadata| (m.len(), m.mtime(), m.mtime_nsec());
     ensure!(
         stamp(&before) == stamp(&after) && text.len() as u64 == before.len(),
         "file changed while it was being read"
@@ -140,30 +167,80 @@ pub fn read(path: &Path, access: Access) -> Result<String> {
     Ok(text)
 }
 
-/// Replace a file this process keeps for itself, in one step. The file must
-/// already exist and pass the same checks as a secret.
-pub fn replace(path: &Path, text: &str) -> Result<()> {
-    read(path, Access::Secret)?;
-    let mut next = path.as_os_str().to_owned();
-    next.push(format!(".{}.next", std::process::id()));
-    let next = Path::new(&next);
-    let written = (|| {
-        let _ = std::fs::remove_file(next);
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(next)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-        std::fs::rename(next, path)?;
-        // So the new name survives a power cut as well.
-        File::open(path.parent().unwrap_or(Path::new("/")))?.sync_all()
-    })();
-    if written.is_err() {
-        let _ = std::fs::remove_file(next);
+pub fn read(path: &Path, access: Access) -> Result<String> {
+    let (dir, name) = open_parent(path, access.owner())?;
+    read_in(&dir, name, access)
+}
+
+/// A directory this process alone writes to for as long as it holds this.
+/// The lock ends with the process, however it ends.
+#[derive(Debug)]
+pub struct OwnDir {
+    dir: File,
+}
+
+impl OwnDir {
+    /// The directory that holds `path`. Fails if another process has it.
+    pub fn lock(path: &Path) -> Result<Self> {
+        let (dir, _) = open_parent(path, my_uid())?;
+        ensure!(
+            dir.metadata()?.uid() == my_uid(),
+            "the directory belongs to another user"
+        );
+        // SAFETY: `dir` is an open descriptor for the length of the call.
+        done(unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) })
+            .context("another process already writes here")?;
+        Ok(Self { dir })
     }
-    written.context("replace protected file")
+
+    pub fn read(&self, name: &OsStr, access: Access) -> Result<String> {
+        read_in(&self.dir, name, access)
+    }
+
+    /// Write a file, in place of the one that has this name.
+    pub fn put(&self, name: &OsStr, access: Access, text: &str) -> Result<()> {
+        self.write(name, access, text, true)
+    }
+
+    /// Write a file that must not exist yet.
+    pub fn create(&self, name: &OsStr, access: Access, text: &str) -> Result<()> {
+        self.write(name, access, text, false)
+    }
+
+    fn write(&self, name: &OsStr, access: Access, text: &str, over: bool) -> Result<()> {
+        ensure!(access.owner() == my_uid(), "only its owner writes this");
+        ensure!(text.len() as u64 <= MAX_BYTES, "file is too large");
+        let mut next = name.to_owned();
+        next.push(".next");
+        let (from, to) = (c_name(&next)?, c_name(name)?);
+        let at = self.dir.as_raw_fd();
+        // SAFETY: in each call below both names are valid C strings and `at`
+        // is an open descriptor for the length of the call.
+        let remove = || done(unsafe { libc::unlinkat(at, from.as_ptr(), 0) });
+        // Left by a process that was stopped here. The lock says it is gone.
+        let _ = remove();
+        let written = (|| -> Result<()> {
+            let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+            let mut file = open_at(Some(&self.dir), &next, flags)?;
+            file.write_all(text.as_bytes())?;
+            // SAFETY: `file` is an open descriptor for the length of the call.
+            done(unsafe { libc::fchmod(file.as_raw_fd(), access.mode()) })?;
+            file.sync_all()?;
+            if over {
+                done(unsafe { libc::renameat(at, from.as_ptr(), at, to.as_ptr()) })?;
+            } else {
+                // Unlike a rename, a link never takes the place of a file.
+                done(unsafe { libc::linkat(at, from.as_ptr(), at, to.as_ptr(), 0) })?;
+                remove()?;
+            }
+            // So the new name survives a power cut as well.
+            Ok(self.dir.sync_all()?)
+        })();
+        if written.is_err() {
+            let _ = remove();
+        }
+        written.context("write protected file")
+    }
 }
 
 #[cfg(test)]
@@ -172,6 +249,10 @@ mod tests {
     use std::fs::{self, Permissions};
     use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
+
+    fn mine() -> Access {
+        Access::Published { by: my_uid() }
+    }
 
     struct Dir {
         _tmp: tempfile::TempDir,
@@ -200,7 +281,7 @@ mod tests {
     fn modes_decide_what_is_accepted() {
         let d = dir();
         let path = file(&d, "f", 0o600);
-        for (mode, config, secret) in [
+        for (mode, published, secret) in [
             (0o600, true, true),
             (0o400, true, true),
             (0o644, true, false),
@@ -209,23 +290,30 @@ mod tests {
             (0o604, true, false),
         ] {
             chmod(&path, mode);
-            assert_eq!(read(&path, Access::Config).is_ok(), config, "{mode:o}");
+            assert_eq!(read(&path, mine()).is_ok(), published, "{mode:o}");
             assert_eq!(read(&path, Access::Secret).is_ok(), secret, "{mode:o}");
         }
     }
 
     #[test]
-    fn a_root_owned_secret_may_be_open_to_our_group_only() {
-        // Needs root to set up, so the rule itself is checked on real metadata.
+    fn only_the_right_owner_is_accepted() {
         let d = dir();
-        let meta = fs::metadata(file(&d, "f", 0o640)).unwrap();
-        let (uid, gid) = (meta.uid(), meta.gid());
-        let ok = check_file(&meta, Access::Secret, uid, gid).is_ok();
-        assert_eq!(ok, uid == 0);
-        assert!(check_file(&meta, Access::Secret, uid, gid.wrapping_add(1)).is_err());
-        if uid != 0 {
-            assert!(check_file(&meta, Access::Config, uid.wrapping_add(1), gid).is_err());
+        let path = file(&d, "f", 0o600);
+        // Somebody else would have to have written this, and did not.
+        let other = Access::Published { by: my_uid() + 1 };
+        assert!(read(&path, other).is_err());
+        let meta = fs::metadata(&path).unwrap();
+        for access in [mine(), Access::Secret] {
+            assert!(check_file(&meta, access, meta.uid()).is_ok());
+            assert!(check_file(&meta, access, meta.uid() + 1).is_err());
         }
+        // Nor may this user own a directory on the way to a published file.
+        let meta = fs::metadata(&d.path).unwrap();
+        assert!(check_dir(&meta, meta.uid(), true).is_ok());
+        assert_eq!(
+            check_dir(&meta, meta.uid() + 1, true).is_ok(),
+            my_uid() == ROOT
+        );
     }
 
     #[test]
@@ -234,12 +322,12 @@ mod tests {
         let real = file(&d, "real", 0o600);
         let link = d.path.join("link");
         symlink(&real, &link).unwrap();
-        assert!(read(&link, Access::Config).is_err());
+        assert!(read(&link, mine()).is_err());
 
         let sub = d.path.join("sub");
         fs::create_dir(&sub).unwrap();
         chmod(&sub, 0o700);
-        assert!(read(&sub, Access::Config).is_err());
+        assert!(read(&sub, mine()).is_err());
         fs::write(sub.join("f"), "text").unwrap();
         chmod(&sub.join("f"), 0o600);
         let by_link = d.path.join("sublink");
@@ -251,10 +339,10 @@ mod tests {
         let name = CString::new(pipe.as_os_str().as_bytes()).unwrap();
         // SAFETY: `name` is a valid C string.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
-        assert!(read(&pipe, Access::Config).is_err());
+        assert!(read(&pipe, mine()).is_err());
 
         fs::hard_link(&real, d.path.join("second")).unwrap();
-        assert!(read(&real, Access::Config).is_err());
+        assert!(read(&real, mine()).is_err());
     }
 
     #[test]
@@ -271,21 +359,36 @@ mod tests {
             assert_eq!(read(&path, Access::Secret).is_ok(), ok, "{mode:o}");
         }
         chmod(&d.path, 0o700);
-        assert!(read(Path::new("relative"), Access::Config).is_err());
-        assert!(read(&d.path.join("../x"), Access::Config).is_err());
-        assert!(read(Path::new("/"), Access::Config).is_err());
-        assert!(read(&d.path.join("absent"), Access::Config).is_err());
+        assert!(read(Path::new("relative"), mine()).is_err());
+        assert!(read(&d.path.join("../x"), mine()).is_err());
+        assert!(read(Path::new("/"), mine()).is_err());
+        assert!(read(&d.path.join("absent"), mine()).is_err());
     }
 
     #[test]
-    fn replace_needs_an_existing_private_file() {
+    fn a_directory_has_one_writer() {
         let d = dir();
-        assert!(replace(&d.path.join("absent"), "new").is_err());
-        let path = file(&d, "f", 0o644);
-        assert!(replace(&path, "new").is_err());
-        chmod(&path, 0o600);
-        replace(&path, "new").unwrap();
-        assert_eq!(read(&path, Access::Secret).unwrap(), "new");
+        let (state, name) = (d.path.join("state"), OsStr::new("state"));
+        let own = OwnDir::lock(&state).unwrap();
+        assert!(OwnDir::lock(&state).is_err());
+        assert!(OwnDir::lock(&d.path.join("another")).is_err());
+
+        own.create(name, Access::Secret, "first").unwrap();
+        assert!(own.create(name, Access::Secret, "again").is_err());
+        own.put(name, Access::Secret, "second").unwrap();
+        assert_eq!(read(&state, Access::Secret).unwrap(), "second");
+        // What an interrupted write left behind is no obstacle.
+        fs::write(d.path.join("state.next"), "half").unwrap();
+        own.put(name, Access::Secret, "third").unwrap();
+        assert_eq!(own.read(name, Access::Secret).unwrap(), "third");
         assert_eq!(fs::read_dir(&d.path).unwrap().count(), 1);
+
+        own.put(name, mine(), "public").unwrap();
+        assert_eq!(fs::metadata(&state).unwrap().mode() & 0o777, 0o644);
+        let other = Access::Published { by: my_uid() + 1 };
+        assert!(own.create(OsStr::new("x"), other, "x").is_err());
+
+        drop(own);
+        OwnDir::lock(&state).unwrap();
     }
 }

@@ -6,7 +6,8 @@
 //! - v2, `{id, revision, status}` → a result whose `structuredContent` and
 //!   single text item are that object and nothing else;
 //! - v3, the same with `provenance`, which is exactly
-//!   `{store, graph_id, namespace, authority_revision}`;
+//!   `{store, graph_id, namespace, authority_revision}`, and a `status` from
+//!   `ig.task.lifecycle/1`. Any other status is a failure;
 //! - `revision_conflict` → a result with `isError: true` and
 //!   `structuredContent {error, current_revision}`, in v3 with `provenance`;
 //! - `not_readable` (no grant, no such task, caller refused) → JSON-RPC
@@ -23,6 +24,7 @@
 
 use crate::protocol::{JsonRpcResponse, error_code};
 use crate::server::DispatchOutcome;
+use ansible_mesh_core::task_lifecycle::TaskLifecycle;
 use serde_json::{Map, Value, json};
 use tracing::info;
 
@@ -127,6 +129,9 @@ fn project(id: Value, outcome: DispatchOutcome, with_provenance: bool) -> JsonRp
     projected.insert("revision".into(), json!(revision));
     projected.insert("status".into(), json!(status));
     if with_provenance {
+        if status.parse::<TaskLifecycle>().is_err() {
+            return failed(id, "unknown_status");
+        }
         let Some(provenance) = provenance(answer) else {
             return failed(id, "malformed_answer");
         };
@@ -195,17 +200,37 @@ mod tests {
     }
 
     #[test]
+    fn v3_shows_the_five_lifecycle_values_and_no_other() {
+        let show = |status: Value| {
+            body(project_v3(
+                json!(1),
+                ok(json!({"id": "task:a", "revision": 3, "status": status,
+                    "provenance": from_beacon()})),
+            ))
+        };
+        for status in TaskLifecycle::ALL.map(TaskLifecycle::as_str) {
+            let resp = show(json!(status));
+            assert_eq!(resp["result"]["structuredContent"]["status"], status);
+        }
+        for unknown in ["open", "done", "in-progress", "cancelled", "Pending", ""] {
+            let resp = show(json!(unknown));
+            assert_eq!(resp["error"]["message"], READ_FAILED, "{unknown}");
+            assert!(resp.get("result").is_none());
+        }
+    }
+
+    #[test]
     fn answer_is_exactly_id_revision_status_and_provenance() {
         let mut provenance = from_beacon();
         provenance["host"] = json!("leak");
         let resp = body(project_v3(
             json!(1),
             ok(
-                json!({"id": "task:a", "revision": 3, "status": "open", "provenance": provenance,
+                json!({"id": "task:a", "revision": 3, "status": "in_progress", "provenance": provenance,
                 "title": "t", "owner": "o", "properties": {"x": 1}}),
             ),
         ));
-        let want = json!({"id": "task:a", "revision": 3, "status": "open",
+        let want = json!({"id": "task:a", "revision": 3, "status": "in_progress",
             "provenance": from_beacon()});
         assert_eq!(resp["result"]["structuredContent"], want);
         assert_eq!(resp["result"]["content"].as_array().unwrap().len(), 1);
@@ -257,7 +282,7 @@ mod tests {
             let mut provenance = from_beacon();
             edit(&mut provenance);
             for mut answer in [
-                json!({"id": "task:a", "revision": 3, "status": "open"}),
+                json!({"id": "task:a", "revision": 3, "status": "in_progress"}),
                 json!({"error": "revision_conflict", "current_revision": 4}),
             ] {
                 answer["provenance"] = provenance.clone();
@@ -277,12 +302,16 @@ mod tests {
             DispatchOutcome::Ok(
                 json!({"content": [{"type": "text", "text": "raw"}], "isError": false}).to_string(),
             ),
-            ok(json!({"id": "task:a", "revision": 0, "status": "open",
-                "provenance": from_beacon()})),
-            ok(json!({"id": "task:a", "revision": "3", "status": "open",
-                "provenance": from_beacon()})),
-            ok(json!({"id": "task:a", "status": "open", "provenance": from_beacon()})),
-            ok(json!({"id": "task:a", "revision": 3, "status": "open"})),
+            ok(
+                json!({"id": "task:a", "revision": 0, "status": "in_progress",
+                "provenance": from_beacon()}),
+            ),
+            ok(
+                json!({"id": "task:a", "revision": "3", "status": "in_progress",
+                "provenance": from_beacon()}),
+            ),
+            ok(json!({"id": "task:a", "status": "in_progress", "provenance": from_beacon()})),
+            ok(json!({"id": "task:a", "revision": 3, "status": "in_progress"})),
             ok(json!({"error": "revision_conflict", "provenance": from_beacon()})),
             ok(json!({"error": "other"})),
             ok(json!(["task:a"])),

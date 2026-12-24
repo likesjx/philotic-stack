@@ -8,6 +8,7 @@ edition = "2024"
 test-support = []
 
 [dependencies]
+ansible-mesh-core = { path = "../ansible-mesh-core" }
 anyhow = "1.0"
 async-trait = "0.1"
 blake3 = "1"

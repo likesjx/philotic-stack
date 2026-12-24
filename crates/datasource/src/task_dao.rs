@@ -14,9 +14,13 @@
 //! - a [`ReadReply`] carries a digest of the exact request it answers and the
 //!   DAO's own binding. The controller withholds the answer otherwise.
 //!
+//! A status is a [`TaskLifecycle`] on both sides, and both signatures cover the
+//! name of that vocabulary, so two runners that know different ones cannot talk.
+//!
 //! Nothing here is advertised to a Membrane, and no key is ever sent or logged.
 
 use crate::protected_file::{self, Access};
+use ansible_mesh_core::task_lifecycle::{self, TaskLifecycle};
 use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -32,13 +36,11 @@ pub const DAO_ROLE: &str = "memgraph-runner";
 /// The one store this contract serves. There is no second value to fall back to.
 pub const STORE: &str = "beacon";
 /// Version of the signed messages below. Any change to their fields raises it.
-pub const CONTRACT: u32 = 2;
+pub const CONTRACT: u32 = 3;
 /// How long a request may live, from issue to expiry.
 pub const REQUEST_LIFETIME_SECS: u64 = 30;
 /// How far ahead of the DAO's clock a request may have been issued.
 const CLOCK_SKEW_SECS: u64 = 5;
-/// Longest status the DAO may return.
-pub const MAX_STATUS: usize = 64;
 /// Requests remembered at once. More than this inside one lifetime is refused.
 const MAX_SEEN: usize = 10_000;
 
@@ -55,16 +57,6 @@ fn plain_name(what: &str, value: &str) -> Result<()> {
         "{what} is not a valid name"
     );
     Ok(())
-}
-
-/// The canonical form of a task status: lower case, digits and underscores,
-/// starting with a letter.
-pub fn is_canonical_status(status: &str) -> bool {
-    status.len() <= MAX_STATUS
-        && status.starts_with(|c: char| c.is_ascii_lowercase())
-        && status
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 /// Which graph an answer comes from. Both runners hold one from their own
@@ -198,7 +190,9 @@ impl Link {
 /// A JSON array of scalars has exactly one encoding here, and quoting keeps
 /// neighbouring fields from running into each other.
 fn message(domain: &str, fields: Value) -> Vec<u8> {
-    json!([domain, CONTRACT, fields]).to_string().into_bytes()
+    json!([domain, CONTRACT, task_lifecycle::CONTRACT, fields])
+        .to_string()
+        .into_bytes()
 }
 
 /// The grant a request rests on. Correlation only: the DAO makes no access
@@ -359,7 +353,10 @@ impl SeenRequests {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskOutcome {
-    Found { revision: u64, status: String },
+    Found {
+        revision: u64,
+        status: TaskLifecycle,
+    },
     Missing,
 }
 
@@ -440,11 +437,8 @@ impl ReadReply {
             "reply does not match the request"
         );
         ensure!(now < request.expires_at, "reply came too late");
-        if let TaskOutcome::Found { revision, status } = &self.result {
-            ensure!(
-                *revision >= 1 && is_canonical_status(status),
-                "reply holds an invalid record"
-            );
+        if let TaskOutcome::Found { revision, .. } = &self.result {
+            ensure!(*revision >= 1, "reply holds an invalid record");
         }
         Ok(self.result)
     }
@@ -527,7 +521,7 @@ mod tests {
     fn found() -> TaskOutcome {
         TaskOutcome::Found {
             revision: 3,
-            status: "open".into(),
+            status: TaskLifecycle::InProgress,
         }
     }
 
@@ -537,7 +531,7 @@ mod tests {
         let good = ask(&controller, "r", "task:a", NOW);
         good.admit(&dao, &binding(), &fresh(), NOW + 5).unwrap();
         let edits: [fn(&mut ReadRequest); 16] = [
-            |r| r.contract = 1,
+            |r| r.contract = 2,
             |r| r.operation = "graph.query".into(),
             |r| r.issuer.hotel = "other".into(),
             |r| r.issuer.guest = "other".into(),
@@ -673,19 +667,33 @@ mod tests {
     fn a_signed_but_invalid_record_is_refused() {
         let (controller, dao) = links();
         let request = ask(&controller, "r", "task:a", NOW);
-        for (revision, status) in [
-            (0, "open".to_owned()),
-            (1, String::new()),
-            (1, "Open".into()),
-            (1, "in progress".into()),
-            (1, "1st".into()),
-            (1, "x".repeat(MAX_STATUS + 1)),
-        ] {
-            let result = TaskOutcome::Found { revision, status };
-            let reply = ReadReply::sign(&dao, &binding(), &request, result);
-            assert!(reply.accept(&controller, &request, NOW).is_err());
+        let result = TaskOutcome::Found {
+            revision: 0,
+            status: TaskLifecycle::Pending,
+        };
+        let reply = ReadReply::sign(&dao, &binding(), &request, result);
+        assert!(reply.accept(&controller, &request, NOW).is_err());
+    }
+
+    #[test]
+    fn a_reply_holds_a_known_status_or_is_no_reply() {
+        let (controller, dao) = links();
+        let request = ask(&controller, "r", "task:a", NOW);
+        for status in TaskLifecycle::ALL {
+            let result = TaskOutcome::Found {
+                revision: 1,
+                status,
+            };
+            let sent = json!(ReadReply::sign(&dao, &binding(), &request, result.clone()));
+            assert_eq!(sent["result"]["status"], status.as_str());
+            let reply: ReadReply = serde_json::from_value(sent.clone()).unwrap();
+            assert_eq!(reply.accept(&controller, &request, NOW).unwrap(), result);
+            for unknown in ["open", "done", "in-progress", "Pending", ""] {
+                let mut sent = sent.clone();
+                sent["result"]["status"] = json!(unknown);
+                assert!(serde_json::from_value::<ReadReply>(sent).is_err());
+            }
         }
-        assert!(is_canonical_status("in_progress"));
     }
 
     #[test]

@@ -22,7 +22,10 @@ async fn main() -> Result<()> {
     // Hotel's database.
     let need = |key: &str| std::env::var(key).with_context(|| format!("{key} is required"));
     let file = |key: &str| need(key).map(PathBuf::from);
-    let binding = DaoBinding::load(&file("PHILOTIC_MEMGRAPH_RUNNER_BINDING")?)?;
+    let binding = DaoBinding::load(
+        &file("PHILOTIC_MEMGRAPH_RUNNER_BINDING")?,
+        protected_file::ROOT,
+    )?;
     let link = Link::load(
         binding.runner,
         &file("PHILOTIC_MEMGRAPH_RUNNER_SIGNING_KEY_FILE")?,

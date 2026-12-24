@@ -17,8 +17,8 @@
 //! - **Key:** `(graph_id, namespace, id)`, nothing else. `kind` is not part of
 //!   it: one id names one node, whatever its kind. A node whose `kind` is not
 //!   `task` is not a task, so it reads as missing.
-//! - **Uniqueness:** the graph must hold this constraint, and the runner
-//!   refuses every read until it does. It never creates it.
+//! - **Uniqueness:** the graph must hold this constraint. The runner looks for
+//!   it before every read, refuses without it, and never creates it.
 //!
 //!   ```text
 //!   CREATE CONSTRAINT ON (n:IgNode)
@@ -27,8 +27,9 @@
 //!
 //! - **`revision`:** an integer of 1 or more. The writer raises it by one in
 //!   the same transaction as any change to the node.
-//! - **`status`:** lower case letters, digits and underscores, starting with a
-//!   letter. The writer stores that form; this runner never converts one.
+//! - **`status`:** one of `ig.task.lifecycle/1`: `pending`, `in_progress`,
+//!   `completed`, `deferred` or `blocked` (see [`TaskLifecycle`]). The writer
+//!   stores that form; this runner never converts another one.
 //!
 //! Two nodes under one key, or a record that breaks a rule, is refused instead
 //! of choosing or repairing.
@@ -38,6 +39,7 @@
 //! The runner cannot know whether its answer will be released, so it logs the
 //! request's random id and what kind of outcome it had, never the task.
 
+use ansible_mesh_core::task_lifecycle::TaskLifecycle;
 use anyhow::{Context, Result, bail, ensure};
 use async_trait::async_trait;
 use datasource::controller::{
@@ -46,13 +48,11 @@ use datasource::controller::{
 use datasource::protected_file::{self, Access};
 use datasource::task_dao::{
     Link, OPERATION, Party, Peer, ReadReply, ReadRequest, SeenRequests, StoreBinding, TaskOutcome,
-    is_canonical_status,
 };
 use neo4rs::{ConfigBuilder, Graph, query};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -78,8 +78,10 @@ pub struct DaoBinding {
 }
 
 impl DaoBinding {
-    pub fn load(path: &Path) -> Result<Self> {
-        let raw = protected_file::read(path, Access::Config).context("store runner binding")?;
+    /// `publisher` is the user who may write it: `root`, outside tests.
+    pub fn load(path: &Path, publisher: u32) -> Result<Self> {
+        let raw = protected_file::read(path, Access::Published { by: publisher })
+            .context("store runner binding")?;
         let binding: Self = serde_json::from_str(&raw).context("parse store runner binding")?;
         binding.store.validate()?;
         Ok(binding)
@@ -94,8 +96,6 @@ pub trait TaskStore: Send + Sync {
 
 pub struct MemgraphStore {
     graph: Graph,
-    /// Set once the uniqueness constraint has been seen.
-    unique: AtomicBool,
 }
 
 /// `host:port` with a loopback address, optionally after `bolt://`. A name such
@@ -136,15 +136,15 @@ impl MemgraphStore {
             .build()?;
         Ok(Self {
             graph: Graph::connect(config)?,
-            unique: AtomicBool::new(false),
         })
     }
 
-    /// Without the constraint, "one node per key" is only a hope.
+    /// Without the constraint, "one node per key" is only a hope. It can be
+    /// dropped while this runner is up, so the answer is never remembered.
+    /// Memgraph does not run this in one transaction with the read; what may
+    /// happen in between is caught by the read itself, which sees any second
+    /// node under the key.
     async fn require_unique_key(&self) -> Result<()> {
-        if self.unique.load(Ordering::Acquire) {
-            return Ok(());
-        }
         let mut rows = self
             .graph
             .execute_read(query(READ_CONSTRAINTS))
@@ -156,7 +156,6 @@ impl MemgraphStore {
             properties.sort();
             if text("constraint type") == "unique" && text("label") == "IgNode" && properties == KEY
             {
-                self.unique.store(true, Ordering::Release);
                 return Ok(());
             }
         }
@@ -189,10 +188,8 @@ impl MemgraphStore {
             return Ok(TaskOutcome::Missing);
         }
         let revision = row.get::<i64>("revision").ok().filter(|r| *r >= 1);
-        let status = row
-            .get::<String>("status")
-            .ok()
-            .filter(|status| is_canonical_status(status));
+        let status = row.get::<String>("status").ok();
+        let status = status.and_then(|status| status.parse::<TaskLifecycle>().ok());
         let (Some(revision), Some(status)) = (revision, status) else {
             bail!("task record is not valid");
         };

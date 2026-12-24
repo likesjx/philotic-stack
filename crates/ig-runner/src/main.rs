@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use datasource::controller::DatasourceProvider;
+use datasource::protected_file::ROOT;
 use datasource::runtime::{DatasourceGuestConfig, run_datasource_controller};
 use ig_runner::build_approval::{BuildApprovalConfig, BuildApprovalProvider};
 use ig_runner::tandem::grants::Grants;
@@ -39,16 +40,17 @@ fn task_read_provider(
         (Some(db), None) => Arc::new(TaskReadProvider::new(GraphStore::new(db), grants)),
         (None, Some(files)) => {
             let provider = TandemReadProvider::new(
-                ControllerBinding::load(&files.binding)?,
+                ControllerBinding::load(&files.binding, ROOT)?,
                 &files
                     .signing_key
                     .context("PHILOTIC_IG_SIGNING_KEY_FILE is required")?,
                 Grants::new(
                     grants.context("PHILOTIC_IG_TASK_READ_GRANTS is required")?,
-                    files
+                    ROOT,
+                    &files
                         .grant_state
                         .context("PHILOTIC_IG_GRANT_STATE_FILE is required")?,
-                ),
+                )?,
                 Arc::new(HotelTaskDao),
             )?;
             provider.link().ensure_started_as(guest_id, node_id)?;
