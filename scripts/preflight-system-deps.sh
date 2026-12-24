@@ -79,7 +79,7 @@ if [[ -n "${PHILOTIC_DESKTOP_DIR:-}" || -n "${PHILOTIC_REFRESH_DESKTOP_UI:-}" ]]
     need_command npm "PHILOTIC_DESKTOP_DIR / PHILOTIC_REFRESH_DESKTOP_UI is set, so build.rs will run 'npm install' and 'npm run build' — and it PANICS if npm is missing" \
         "brew install node"
 else
-    pass "PHILOTIC_DESKTOP_DIR unset — build.rs reuses the committed ui-dist and never invokes npm"
+    pass "PHILOTIC_DESKTOP_DIR unset — build.rs only needs npm if a desktop repo sits next to this one and ui-dist is empty"
 fi
 
 printf '\n'
