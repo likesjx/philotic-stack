@@ -578,7 +578,7 @@ fn native_runner_tools_observation_has_only_allowlisted_metadata() {
 
 fn oauth_binding() -> serde_json::Value {
     serde_json::json!({"scheme":"oauth_resource","issuer":"https://issuer.example",
-        "resource":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+        "resource":"https://mcp.example/intelgraph/mcp","scope":"ig:task.read",
         "allowed_clients":["claude"],"allowed_subjects":["synthetic-owner"]})
 }
 
@@ -594,7 +594,7 @@ impl super::super::oauth_gate::OAuthIntrospector for FakeIssuer {
         let now = unix_ts();
         let mut reply = serde_json::json!({"active":true,"iss":"https://issuer.example",
             "sub":"synthetic-owner","client_id":"claude",
-            "aud":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+            "aud":"https://mcp.example/intelgraph/mcp","scope":"ig:task.read",
             "iat":now-10,"exp":now+300,"grant_version":"0:1"});
         match token {
             "good" => {}
@@ -615,8 +615,8 @@ fn good_principal() -> McpOAuthPrincipal {
         iss: "https://issuer.example".into(),
         sub: "synthetic-owner".into(),
         client_id: "claude".into(),
-        aud: "https://mcp.example/intelligraph/mcp".into(),
-        scope: vec!["intelligraph:task.read".into()],
+        aud: "https://mcp.example/intelgraph/mcp".into(),
+        scope: vec!["ig:task.read".into()],
         iat: 0,
         exp: 0,
         grant_version: None,
@@ -801,7 +801,7 @@ async fn oauth_resource_reaches_ig_runner_only_with_an_issuer_vouched_token() {
     assert_eq!(task["trust"]["client_id"], "claude");
     assert_eq!(
         task["trust"]["resource"],
-        "https://mcp.example/intelligraph/mcp"
+        "https://mcp.example/intelgraph/mcp"
     );
     assert!(
         !task_json.contains("synthetic-owner"),

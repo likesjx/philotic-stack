@@ -1241,7 +1241,7 @@ async fn native_admission_unavailable_logs_safe_correlated_event() {
 fn ig_binding() -> McpAuthScheme {
     serde_json::from_value(
         json!({"scheme":"oauth_resource","issuer":"https://issuer.example",
-        "resource":"https://mcp.example/intelligraph/mcp","scope":"intelligraph:task.read",
+        "resource":"https://mcp.example/intelgraph/mcp","scope":"ig:task.read",
         "allowed_clients":["claude"],"allowed_subjects":["synthetic-owner"]}),
     )
     .unwrap()
@@ -1338,8 +1338,8 @@ fn ig_harness(socket: String) -> Harness {
 #[test]
 fn oauth_metadata_url_follows_rfc_9728() {
     assert_eq!(
-        server::oauth_metadata_url("https://mcp.example/intelligraph/mcp").as_deref(),
-        Some("https://mcp.example/.well-known/oauth-protected-resource/intelligraph/mcp")
+        server::oauth_metadata_url("https://mcp.example/intelgraph/mcp").as_deref(),
+        Some("https://mcp.example/.well-known/oauth-protected-resource/intelgraph/mcp")
     );
     assert_eq!(server::oauth_metadata_url("http://mcp.example/x"), None);
 }
@@ -1362,7 +1362,7 @@ async fn oauth_resource_call_without_an_admitted_bearer_gets_a_401_challenge() {
         let challenge = resp.headers()["www-authenticate"].to_str().unwrap();
         assert!(
             challenge.contains(
-                "https://mcp.example/.well-known/oauth-protected-resource/intelligraph/mcp"
+                "https://mcp.example/.well-known/oauth-protected-resource/intelgraph/mcp"
             ),
             "{challenge}"
         );
@@ -1458,7 +1458,7 @@ async fn ig_task_read_not_readable_is_permission_denied_without_a_challenge() {
             json!({"name":"ig.task.read","arguments":{"task_ref":"task:x","expected_revision":1}}),
         ),
         Some("Bearer good"),
-        "/intelligraph/mcp",
+        "/intelgraph/mcp",
     )
     .await;
     assert_eq!(resp.status().as_u16(), 200);
@@ -1495,7 +1495,7 @@ async fn resource_call(
 }
 
 #[tokio::test]
-async fn intelligraph_route_serves_only_its_own_resource_tools() {
+async fn intelgraph_route_serves_only_its_own_resource_tools() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let (socket, seen) = spawn_stub_hotel(dir.path());
     let mut vault = HashMap::new();
@@ -1517,7 +1517,7 @@ async fn intelligraph_route_serves_only_its_own_resource_tools() {
         &h.state,
         rpc("tools/list", json!({})),
         Some("Bearer good"),
-        "/intelligraph/mcp",
+        "/intelgraph/mcp",
     )
     .await;
     assert_eq!(status, 200, "{listed}");
@@ -1544,7 +1544,7 @@ async fn intelligraph_route_serves_only_its_own_resource_tools() {
         &h.state,
         rpc("tools/call", json!({"name":"echo","arguments":{"q":"x"}})),
         Some("Bearer good"),
-        "/intelligraph/mcp",
+        "/intelgraph/mcp",
     )
     .await;
     assert_eq!(status, 200);
@@ -1563,7 +1563,7 @@ async fn intelligraph_route_serves_only_its_own_resource_tools() {
 }
 
 #[tokio::test]
-async fn intelligraph_route_challenges_with_its_own_metadata() {
+async fn intelgraph_route_challenges_with_its_own_metadata() {
     let dir = tempfile::tempdir_in("/tmp").unwrap();
     let (socket, _) = spawn_stub_hotel(dir.path());
     let h = ig_harness(socket);
@@ -1577,14 +1577,14 @@ async fn intelligraph_route_challenges_with_its_own_metadata() {
                     "arguments":{"task_ref":"task:x","expected_revision":1}}),
             ),
             auth,
-            "/intelligraph/mcp",
+            "/intelgraph/mcp",
         )
         .await;
         assert_eq!(status, 401, "{auth:?}");
         assert_eq!(
             challenge.as_deref(),
             Some(
-                "Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource/intelligraph/mcp\""
+                "Bearer resource_metadata=\"https://mcp.example/.well-known/oauth-protected-resource/intelgraph/mcp\""
             )
         );
     }
@@ -1608,7 +1608,7 @@ async fn oauth_resource_tools_list_only_what_the_hotel_admits() {
     assert_eq!(tools[0]["description"], "exact task read");
     assert_eq!(
         tools[0]["securitySchemes"],
-        json!([{"type":"oauth2","scopes":["intelligraph:task.read"]}])
+        json!([{"type":"oauth2","scopes":["ig:task.read"]}])
     );
     for auth in [None, Some("Bearer not-vouched")] {
         let (_, listed) = call(&h.state, rpc("tools/list", json!({})), auth, false).await;
@@ -1622,7 +1622,7 @@ async fn oauth_resource_metadata_is_published_per_resource_path() {
     let h = harness(false, ExposureTier::Local, HashMap::new());
     h.set_endpoint(endpoint_with(vec![ig_tool()], None)).await;
     let resp =
-        server::resource_metadata_for_path(State(h.state.clone()), Path("intelligraph/mcp".into()))
+        server::resource_metadata_for_path(State(h.state.clone()), Path("intelgraph/mcp".into()))
             .await;
     assert_eq!(resp.status().as_u16(), 200);
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 16)
@@ -1631,9 +1631,9 @@ async fn oauth_resource_metadata_is_published_per_resource_path() {
     let doc: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(
         doc,
-        json!({"resource":"https://mcp.example/intelligraph/mcp",
+        json!({"resource":"https://mcp.example/intelgraph/mcp",
             "authorization_servers":["https://issuer.example"],
-            "scopes_supported":["intelligraph:task.read"],
+            "scopes_supported":["ig:task.read"],
             "bearer_methods_supported":["header"]})
     );
     let other =
