@@ -3,7 +3,7 @@ title: Release Train — Sync main, Tag v0.2.0, Ship Hotels From Release Artifac
 doc_type: proposal
 domain: deployment-distribution
 status: proposed
-last_updated: 2026-10-05
+last_updated: 2026-12-23
 tags:
 - release
 - ci
@@ -178,8 +178,8 @@ Rewrite `.github/workflows/release.yml`:
      `macos-13` (retired) and Linux arm64.
 2. **Build steps:**
    - install `libopus-dev` on Linux and `opus` on macOS;
-   - reuse the desktop-dist staging from `build-linux.yml:60-98`. Do **not** set
-     `PHILOTIC_DESKTOP_DIR`, which triggers the broken npm build;
+   - build from this repository only, so `philotic-web` embeds the placeholder
+     UI. Do **not** set `PHILOTIC_DESKTOP_DIR`, which triggers the npm build;
    - set `PHILOTIC_BUILD_SHA=${{ github.sha }}`;
    - build every package listed in `release/packages.toml`.
 3. **Assets:**
@@ -282,9 +282,9 @@ CI. R4 and R5 are independent once release assets exist.
 
 ## Risks
 
-- **Desktop UI embed.** `philotic-web/build.rs` pulls the private
-  `jaredlikes-desktop` dist. The release job needs `DESKTOP_REPO_TOKEN` (not
-  `TAP_GITHUB_TOKEN`), or it ships a placeholder UI. Decide before R3.
+- **Desktop UI embed.** CI builds use only this repository, so releases ship the
+  placeholder UI. A hotel that serves a locally built UI loses it when it
+  installs a release. Decide how those hotels get the UI before R5.
 - **Homebrew rustc vs rustup.** Mac CI builds use rustup's toolchain from
   `rust-toolchain.toml`, while local Mac builds use Homebrew rustc. Accept the
   mismatch: releases come from CI only.
@@ -307,6 +307,6 @@ is the runbook for v0.3.0.
 
 1. Merge commit or fast-forward for the develop → main sync?
 2. Re-enable the "Protect & Serve" ruleset on `main`?
-3. Release UI source: the token for `jaredlikes-desktop` in the release job, or
-   ship without the desktop UI?
+3. Release UI source: releases ship without the desktop UI. Does it need its own
+   private delivery path to the hotels?
 4. Keep the Homebrew tap job, or drop it until the tap repo is audited?
