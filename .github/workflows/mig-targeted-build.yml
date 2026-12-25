@@ -1,0 +1,69 @@
+{
+  "name": "Provisional targeted MIG package",
+  "on": {
+    "push": {
+      "branches": [
+        "ci/mig-16567c26-once"
+      ]
+    }
+  },
+  "permissions": {
+    "contents": "read"
+  },
+  "concurrency": {
+    "group": "mig-16567c26-once",
+    "cancel-in-progress": false
+  },
+  "jobs": {
+    "mig": {
+      "if": "github.repository == 'likesjx/philotic-stack' && github.run_attempt == 1",
+      "runs-on": "ubuntu-24.04",
+      "timeout-minutes": 120,
+      "env": {
+        "CARGO_BUILD_JOBS": "1",
+        "CARGO_INCREMENTAL": "0",
+        "CARGO_PROFILE_TEST_DEBUG": "0",
+        "PHILOTIC_KEYCHAIN_ENABLED": "0",
+        "PHILOTIC_BUILD_SHA": "16567c2614584cdb8d2cd3c81eec253cdc1e1c71"
+      },
+      "steps": [
+        {
+          "uses": "actions/checkout@11d5960a326750d5838078e36cf38b85af677262",
+          "with": {
+            "ref": "16567c2614584cdb8d2cd3c81eec253cdc1e1c71",
+            "persist-credentials": false
+          }
+        },
+        {
+          "uses": "dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f",
+          "with": {
+            "toolchain": "1.94.0",
+            "targets": "x86_64-unknown-linux-gnu"
+          }
+        },
+        {
+          "id": "proof",
+          "name": "Exact two libraries/tests/bins only",
+          "shell": "bash",
+          "env": {
+            "CARGO_HOME": "${{ runner.temp }}/mig-cargo",
+            "CARGO_TARGET_DIR": "${{ runner.temp }}/mig-target",
+            "TMPDIR": "${{ runner.temp }}"
+          },
+          "run": "set -euo pipefail\n[ \"$GITHUB_RUN_ATTEMPT\" = 1 ]; [ \"$(id -u)\" != 0 ]\n[ \"$(git rev-parse HEAD)\" = 16567c2614584cdb8d2cd3c81eec253cdc1e1c71 ]\nprintf '%s  Cargo.lock\\n' c332dc3bffefec3228d66f3d3023bbe966c95dd558edd644ab2bacdcfdb63df2 | sha256sum -c -\n[ \"$(rustc --version | cut -d' ' -f1-2)\" = 'rustc 1.94.0' ]\npython3 - <<'INNER'\nimport os,pathlib,subprocess,time,signal,hashlib,re,json,stat,tarfile,gzip\nroot=pathlib.Path.cwd();target=pathlib.Path(os.environ['CARGO_TARGET_DIR']);target.mkdir(exist_ok=False);logs=pathlib.Path(os.environ['RUNNER_TEMP'])/'mig-owned-logs';logs.mkdir(exist_ok=False)\ndef floor():\n s=os.statvfs(target);assert s.f_bavail*s.f_frsize>=4*1024**3,'DISK_FLOOR'\ndef run(name,args):\n floor();start=time.monotonic()\n with open(logs/(name+'.log'),'xb') as f:\n  q=subprocess.Popen(args,stdout=f,stderr=subprocess.STDOUT,start_new_session=True)\n  try:\n   while q.poll() is None:\n    floor();assert time.monotonic()-start<3600,'TIME_CAP';time.sleep(2)\n   assert q.returncode==0,name+'_FAILED'\n  finally:\n   if q.poll() is None:os.killpg(q.pid,signal.SIGKILL);q.wait()\n return (logs/(name+'.log')).read_text()\n# Locked Linux-target acquisition;workspace-wide scope must be approved.\nrun('acquire',['cargo','fetch','--locked','--target','x86_64-unknown-linux-gnu']);os.environ['CARGO_NET_OFFLINE']='true'\ncounts={}\nfor pkg in ['ig-runner','memgraph-runner']:\n t=run(pkg+'-lib-tests',['cargo','test','--offline','--locked','--target','x86_64-unknown-linux-gnu','-p',pkg,'--lib','--','--test-threads=1'])\n matches=re.findall(r'test result: ok\\. ([0-9]+) passed; 0 failed;',t);assert len(matches)==1 and int(matches[0])>0,'NO_POSITIVE_LIB_TESTS';counts[pkg]=int(matches[0])\n run(pkg+'-release',['cargo','build','--offline','--locked','--release','--target','x86_64-unknown-linux-gnu','-p',pkg,'--bin',pkg])\nstage=root/'mig-artifact-stage';stage.mkdir(mode=0o700);records={}\nfor name in ['ig-runner','memgraph-runner']:\n source=target/'x86_64-unknown-linux-gnu/release'/name;fd=os.open(source,os.O_RDONLY|os.O_NOFOLLOW)\n try:\n  st=os.fstat(fd);assert stat.S_ISREG(st.st_mode) and 0<st.st_size<=128*1024**2\n  data=b''\n  for c in iter(lambda:os.read(fd,1048576),b''):data+=c;assert len(data)<=128*1024**2\n  after=os.fstat(fd);pathst=source.lstat();ident=lambda s:(s.st_dev,s.st_ino,s.st_mode,s.st_size,s.st_mtime_ns,s.st_ctime_ns)\n  assert ident(st)==ident(after)==ident(pathst) and len(data)==st.st_size and data[:6]==b'\\x7fELF\\x02\\x01'\n finally:os.close(fd)\n out=os.open(stage/name,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)\n with os.fdopen(out,'wb') as f:f.write(data);f.flush();os.fsync(f.fileno())\n assert (stage/name).stat().st_nlink==1 and (stage/name).read_bytes()==data\n abi=run(name+'-readelf',['readelf','-h','-l','-d','--version-info',str(stage/name)])\n records[name]={'bytes':len(data),'sha256':hashlib.sha256(data).hexdigest(),'needed':sorted(set(re.findall(r'\\(NEEDED\\).*?\\[([^]]+)\\]',abi))),'required_versions':sorted(set(re.findall(r'Name: ((?:GLIBC|GLIBCXX|CXXABI|GCC|OPENSSL)_[A-Za-z0-9_.]+)',abi)))}\nproof={'status':'TWO_MIG_BINARIES_BUILT_ABI_COMPATIBILITY_PENDING','source_commit':'16567c2614584cdb8d2cd3c81eec253cdc1e1c71','lock_sha256':'c332dc3bffefec3228d66f3d3023bbe966c95dd558edd644ab2bacdcfdb63df2','build_sha':os.environ['PHILOTIC_BUILD_SHA'],'test_counts':counts,'artifacts':records,'rustc':subprocess.check_output(['rustc','--version'],text=True).strip(),'cargo':subprocess.check_output(['cargo','--version'],text=True).strip(),'image_version':os.environ.get('ImageVersion','UNKNOWN'),'run_id':os.environ['GITHUB_RUN_ID'],'deployment_authority':False}\nb=(json.dumps(proof,sort_keys=True,indent=2)+'\\n').encode();assert len(b)<65536;(stage/'provenance.json').write_bytes(b)\nassert set(p.name for p in stage.iterdir())=={'ig-runner','memgraph-runner','provenance.json'}\nfor f in stage.iterdir():assert f.is_file() and not f.is_symlink() and f.stat().st_nlink==1\nout=root/'mig-candidate.tar.gz'\nwith open(out,'xb') as f,gzip.GzipFile(filename='',mode='wb',fileobj=f,mtime=0) as gz,tarfile.open(fileobj=gz,mode='w|') as t:\n for name in sorted(['ig-runner','memgraph-runner','provenance.json']):\n  data=(stage/name).read_bytes();m=tarfile.TarInfo(name);m.size=len(data);m.mode=0o600;m.uid=m.gid=m.mtime=0;import io;t.addfile(m,io.BytesIO(data))\nwith tarfile.open(out,'r|gz') as t:\n seen=set()\n for m in t:\n  assert m.name in {'ig-runner','memgraph-runner','provenance.json'} and m.name not in seen and m.isfile();seen.add(m.name);assert t.extractfile(m).read()==(stage/m.name).read_bytes()\n assert len(seen)==3\nfloor();print('MIG_ARTIFACT_SHA256',hashlib.sha256(out.read_bytes()).hexdigest())\nwith open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('ready=true\\n')\nINNER\n"
+        },
+        {
+          "if": "success() && steps.proof.outputs.ready == 'true'",
+          "uses": "actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02",
+          "with": {
+            "name": "mig-16567c26-${{ github.run_id }}",
+            "path": "mig-candidate.tar.gz",
+            "retention-days": 1,
+            "overwrite": false,
+            "if-no-files-found": "error"
+          }
+        }
+      ]
+    }
+  }
+}
