@@ -547,3 +547,376 @@ mod tests {
         );
     }
 }
+
+/// Pure validation shared with the membrane's conditional apply path.
+/// This validates shape/parity, not caller authority or approval provenance.
+pub fn memory_restore_value(current: &serde_json::Value, approved: &serde_json::Value, rules: &serde_json::Value) -> Result<serde_json::Value> {
+    anyhow::ensure!(current["endpoint_id"]=="memory-recall" && current["owner_agent_id"]=="agent-beacon-01" && current["allow_unauthenticated"]==false,"endpoint scope");
+    anyhow::ensure!(rules==&current["preapproval_rules"] && rules==&approved["preapproval_rules"] && rules.as_array().is_some_and(|a|a.len()==5 && a.iter().all(|r|r["expires_at"]==1799971200u64)),"rules drift");
+    let old=approved["tools"].as_array().context("approved tools")?;
+    let recalls:Vec<_>=old.iter().filter(|t|matches!(t["name"].as_str(),Some("muninn.recall"|"muninn.recall_personal"|"muninn.recall_claude"))).cloned().collect();
+    anyhow::ensure!(old.len()==5 && recalls.len()==3 && current["tools"]==serde_json::json!(recalls),"recall drift");
+    let names:std::collections::BTreeSet<_>=old.iter().filter_map(|t|t["name"].as_str()).collect();
+    anyhow::ensure!(names==["muninn.recall","muninn.recall_personal","muninn.recall_claude","muninn.remember_personal","muninn.remember_claude"].into_iter().collect(),"tool scope");
+    let mut next=current.clone();
+    next["tools"]=serde_json::json!(old);
+    Ok(next)
+}
+impl GraphDomain {
+    /// Caller must enforce same-OS-account, owner-prefixed operator authority.
+    /// Raw reviewed input hash is fixed by this release, never supplied by caller.
+    pub fn restore_memory_tools_hot(&self, owner:&str, expected:&str, expected_rules:&str, approved_before:&str, backup:&str, attempt:&str, connection:&str, approval:&str, now:u64, expires:u64, reconcile:bool)->Result<(String,String,McpEndpointConfig)> {
+        anyhow::ensure!(owner=="agent-beacon-01" && !approval.trim().is_empty() && approval.len()<=256 && uuid::Uuid::parse_str(attempt).is_ok() && uuid::Uuid::parse_str(connection).is_ok(),"authority/attempt scope");
+        anyhow::ensure!(expires>now && expires<=now.saturating_add(120),"window");
+        anyhow::ensure!(hex::encode(Sha256::digest(backup.as_bytes()))=="26c83a6baec982e66c0dd3db2d7194742ea300a4b77458eb8e84413c5a5f1b80","reviewed input hash");
+        let wrapped:serde_json::Value=serde_json::from_str(backup)?;
+        let approved=if let Some(s)=wrapped["value"].as_str(){serde_json::from_str(s)?}else{wrapped["value"].clone()};
+        let key=Self::config_key("__mcp_endpoint__:memory-recall");let old=self.adapter.get_node(&key)?.context("missing endpoint")?;
+        let value:serde_json::Value=serde_json::from_str(old.data["value"].as_str().context("endpoint")?)?;
+        anyhow::ensure!(value["owner_agent_id"]==owner && endpoint_digest(&value)?==expected,"endpoint drift");
+        let ikey=Self::config_key("__mcp_preapproval__:memory-recall");let index=self.adapter.get_node(&ikey)?.context("missing rules")?;
+        let rules:serde_json::Value=serde_json::from_str(index.data["value"].as_str().context("rules")?)?;
+        anyhow::ensure!(endpoint_digest(&rules)?==expected_rules && rules==value["preapproval_rules"],"rules drift");
+        if reconcile {
+            let intent=&old.data["memory_hot_restore_intent"];
+            anyhow::ensure!(intent["attempt"]==attempt && intent["connection"]==connection && intent["approval"]==approval && intent["after"]==expected && intent["rules"]==expected_rules && intent["expires"]==expires && intent["before"]==approved_before && matches!(intent["state"].as_str(),Some("pending"|"accepted")),"intent mismatch");
+            anyhow::ensure!(value["tools"]==approved["tools"] && rules==approved["preapproval_rules"],"reconcile drift");
+            let original_before=intent["before"].as_str().context("intent before")?.to_owned();
+            anyhow::ensure!(self.adapter.compare_exchange_nodes_before(&[(old.clone(),old),(index.clone(),index)],now,expires)?,"concurrent change");
+            return Ok((expected.to_owned(),original_before,serde_json::from_value(value)?));
+        }
+        anyhow::ensure!(old.data.get("memory_hot_restore_intent").is_none(),"attempt already reserved");
+        anyhow::ensure!(expected==approved_before,"protected approval before digest");
+        let next_value=memory_restore_value(&value,&approved,&rules)?;
+        let digest=endpoint_digest(&next_value)?;let config=serde_json::from_value(next_value.clone())?;
+        let mut next=old.clone();next.data["value"]=serde_json::to_string(&next_value)?.into();
+        next.data["memory_hot_restore_intent"]=serde_json::json!({"attempt":attempt,"connection":connection,"approval":approval,"before":expected,"after":digest,"rules":expected_rules,"expires":expires,"state":"pending"});
+        anyhow::ensure!(self.adapter.compare_exchange_nodes_before(&[(old,next),(index.clone(),index)],now,expires)?,"concurrent change");
+        Ok((digest,expected.to_owned(),config))
+    }
+}
+#[cfg(test)]
+mod hot_restore_tests {
+ use super::*;
+ fn values()->(serde_json::Value,serde_json::Value,serde_json::Value){
+  let rules=serde_json::json!((0..5).map(|i|serde_json::json!({"expires_at":1799971200u64,"rule":i})).collect::<Vec<_>>());
+  let old=serde_json::json!({"tools":[{"name":"muninn.recall"},{"name":"muninn.recall_personal"},{"name":"muninn.recall_claude"},{"name":"muninn.remember_claude"},{"name":"muninn.remember_personal"}],"preapproval_rules":rules});
+  let current=serde_json::json!({"endpoint_id":"memory-recall","owner_agent_id":"agent-beacon-01","allow_unauthenticated":false,"port":8914,"future":"untouched","tools":old["tools"].as_array().unwrap()[..3],"preapproval_rules":rules});
+  (current,old,rules)
+ }
+ #[test] fn exact_two_only_and_unrelated_immutable(){let (current,old,rules)=values();let next=memory_restore_value(&current,&old,&rules).unwrap();let mut parity=next.clone();parity["tools"]=current["tools"].clone();assert_eq!(parity,current);assert_eq!(next["tools"].as_array().unwrap().len(),5);assert_eq!(next["preapproval_rules"],rules);}
+ #[test] fn changed_rule_or_recall_refused(){let(c,a,r)=values();let mut changed=r.clone();changed[0]["expires_at"]=0.into();assert!(memory_restore_value(&c,&a,&changed).is_err());let mut c=c;c["tools"][0]["name"]="other".into();assert!(memory_restore_value(&c,&a,&r).is_err());}
+ #[test] fn wrong_owner_and_duplicate_save_refused(){let(c,a,r)=values();let mut wrong=c.clone();wrong["owner_agent_id"]="other".into();assert!(memory_restore_value(&wrong,&a,&r).is_err());let mut a=a;a["tools"][4]["name"]="muninn.remember_claude".into();assert!(memory_restore_value(&c,&a,&r).is_err());}
+ #[test] fn concurrent_snapshot_refuses_and_preserves_winner() {
+  let storage=crate::sqlite_storage::SqliteGraphStorage::open_in_memory().unwrap();
+  let graph=GraphDomain::new(Arc::new(storage.adapter()));
+  graph.set_config_value("__mcp_endpoint__:memory-recall","{\"version\":1}").unwrap();
+  let key=GraphDomain::config_key("__mcp_endpoint__:memory-recall");
+  let old=graph.adapter.get_node(&key).unwrap().unwrap();
+  graph.set_config_value("__mcp_endpoint__:memory-recall","{\"version\":2}").unwrap();
+  let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+  assert!(!graph.adapter.compare_exchange_nodes_before(&[(old.clone(),old)],now,now+60).unwrap());
+  assert_eq!(graph.get_config_value("__mcp_endpoint__:memory-recall").unwrap().unwrap(),"{\"version\":2}");
+ }
+}
+impl GraphDomain {
+    pub(super) fn preserve_hot_intent_on_config_write(
+        &self,
+        key: &str,
+        value: &str,
+    ) -> Result<Option<()>> {
+        if !matches!(
+            key,
+            "__mcp_endpoint__:memory-recall" | "__mcp_preapproval__:memory-recall"
+        ) {
+            return Ok(None);
+        }
+        let ek = Self::config_key("__mcp_endpoint__:memory-recall");
+        let Some(endpoint) = self.adapter.get_node(&ek)? else {
+            return Ok(None);
+        };
+        let mut next_endpoint = endpoint.clone();
+        if endpoint.data.get("memory_hot_restore_intent").is_some() {
+            next_endpoint.data["memory_hot_restore_intent"]["state"] = "invalidated".into();
+        }
+        let changes = if key == "__mcp_endpoint__:memory-recall" {
+            next_endpoint.data["value"] = value.into();
+            vec![(endpoint, next_endpoint)]
+        } else {
+            let ik = Self::config_key(key);
+            let Some(old) = self.adapter.get_node(&ik)? else {
+                anyhow::ensure!(
+                    endpoint.data.get("memory_hot_restore_intent").is_none(),
+                    "approval index missing with intent"
+                );
+                return Ok(None);
+            };
+            let mut next = old.clone();
+            next.data["value"] = value.into();
+            vec![(endpoint, next_endpoint), (old, next)]
+        };
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)?
+            .as_secs();
+        anyhow::ensure!(
+            self.adapter
+                .compare_exchange_nodes_before(&changes, now, now + 5)?,
+            "concurrent ordinary writer; intent retained"
+        );
+        Ok(Some(()))
+    }
+    pub fn acknowledge_memory_hot_restore(
+        &self,
+        attempt: &str,
+        connection: &str,
+        digest: &str,
+        rules_digest: &str,
+        applied: bool,
+        now: u64,
+        expected_expiry: u64,
+    ) -> Result<()> {
+        let key = Self::config_key("__mcp_endpoint__:memory-recall");
+        let old = self.adapter.get_node(&key)?.context("endpoint")?;
+        let v: serde_json::Value =
+            serde_json::from_str(old.data["value"].as_str().context("config")?)?;
+        let i = &old.data["memory_hot_restore_intent"];
+        let expires = i["expires"].as_u64().context("expiry")?;
+        anyhow::ensure!(
+            now < expires
+                && expires == expected_expiry
+                && i["rules"] == rules_digest
+                && i["attempt"] == attempt
+                && i["connection"] == connection
+                && i["after"] == digest
+                && (i["state"] == "pending" || (applied && i["state"] == "accepted"))
+                && endpoint_digest(&v)? == digest,
+            "ack intent/config drift"
+        );
+        let ik = Self::config_key("__mcp_preapproval__:memory-recall");
+        let index = self.adapter.get_node(&ik)?.context("rules")?;
+        let rules: serde_json::Value =
+            serde_json::from_str(index.data["value"].as_str().context("index")?)?;
+        anyhow::ensure!(
+            rules == v["preapproval_rules"] && endpoint_digest(&rules)? == rules_digest,
+            "ack rule drift"
+        );
+        let mut next = old.clone();
+        next.data["memory_hot_restore_intent"]["accepted_at"] = now.into();
+        next.data["memory_hot_restore_intent"]["state"] =
+            if applied { "accepted" } else { "refused" }.into();
+        anyhow::ensure!(
+            self.adapter.compare_exchange_nodes_before(
+                &[(old, next), (index.clone(), index)],
+                now,
+                expires
+            )?,
+            "ack raced"
+        );
+        Ok(())
+    }
+
+    // "accepted" records Hotel acceptance of a staged table. The membrane may
+    // never have received the reply. It is not evidence of public visibility.
+    pub fn memory_hot_current(
+        &self,
+        attempt: Option<&str>,
+        connection: &str,
+        config: &serde_json::Value,
+        now: u64,
+    ) -> Result<bool> {
+        let key = Self::config_key("__mcp_endpoint__:memory-recall");
+        let old = self.adapter.get_node(&key)?.context("missing endpoint")?;
+        let intent = &old.data["memory_hot_restore_intent"];
+        let Some(expires) = intent["expires"].as_u64() else {
+            return Ok(false);
+        };
+        let Some(accepted) = intent["accepted_at"].as_u64() else {
+            return Ok(false);
+        };
+        // The short operator window bounds admission, not the lifetime of the
+        // existing grants. The two named runner checks still require live rules.
+        if intent["state"] != "accepted"
+            || intent["connection"] != connection
+            || intent["attempt"].as_str().is_none_or(str::is_empty)
+            || attempt.is_some_and(|a| intent["attempt"] != a)
+            || accepted >= expires
+            || accepted > now
+            || (attempt.is_some() && now >= expires)
+            || intent["after"] != endpoint_digest(config)?
+        {
+            return Ok(false);
+        }
+        let value: serde_json::Value =
+            serde_json::from_str(old.data["value"].as_str().context("config")?)?;
+        let idx = self
+            .adapter
+            .get_node(&Self::config_key("__mcp_preapproval__:memory-recall"))?
+            .context("missing rules")?;
+        let rules: serde_json::Value =
+            serde_json::from_str(idx.data["value"].as_str().context("rules")?)?;
+        if value != *config
+            || rules != value["preapproval_rules"]
+            || intent["rules"] != endpoint_digest(&rules)?
+        {
+            return Ok(false);
+        }
+        // Both normal writers invalidate this node, even on an identical value.
+        Ok(self
+            .adapter
+            .get_node(&key)?
+            .is_some_and(|n| n.data == old.data))
+    }
+}
+
+#[cfg(test)]
+mod hot_ack_tests {
+    use super::*;
+    #[test]
+    fn actual_ack_then_ordinary_writer_invalidates_without_erasing_attempt() {
+        let storage = crate::sqlite_storage::SqliteGraphStorage::open_in_memory().unwrap();
+        let g = GraphDomain::new(Arc::new(storage.adapter()));
+        let value = serde_json::json!({"preapproval_rules":[1,2,3,4,5],"tools":["synthetic"],"updated_at":1});
+        let rules = value["preapproval_rules"].clone();
+        g.set_config_value("__mcp_endpoint__:memory-recall", &value.to_string())
+            .unwrap();
+        g.set_config_value("__mcp_preapproval__:memory-recall", &rules.to_string())
+            .unwrap();
+        let key = GraphDomain::config_key("__mcp_endpoint__:memory-recall");
+        let mut node = g.adapter.get_node(&key).unwrap().unwrap();
+        let digest = endpoint_digest(&value).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        node.data["memory_hot_restore_intent"] = serde_json::json!({"attempt":"synthetic-attempt","connection":"synthetic-connection","after":digest,"rules":endpoint_digest(&rules).unwrap(),"expires":now+60,"state":"pending"});
+        g.adapter.upsert_node(&node).unwrap();
+        assert!(
+            g.acknowledge_memory_hot_restore(
+                "synthetic-attempt",
+                "wrong",
+                &digest,
+                &endpoint_digest(&rules).unwrap(),
+                true,
+                now,
+                now + 60
+            )
+            .is_err()
+        );
+        g.acknowledge_memory_hot_restore(
+            "synthetic-attempt",
+            "synthetic-connection",
+            &digest,
+            &endpoint_digest(&rules).unwrap(),
+            true,
+            now,
+            now + 60,
+        )
+        .unwrap();
+        assert!(
+            g.memory_hot_current(
+                Some("synthetic-attempt"),
+                "synthetic-connection",
+                &value,
+                now
+            )
+            .unwrap()
+        );
+        assert!(
+            !g.memory_hot_current(None, "replacement", &value, now)
+                .unwrap()
+        );
+        assert!(
+            !g.memory_hot_current(
+                Some("synthetic-attempt"),
+                "synthetic-connection",
+                &value,
+                now + 60
+            )
+            .unwrap()
+        );
+        assert!(
+            g.acknowledge_memory_hot_restore(
+                "synthetic-attempt",
+                "synthetic-connection",
+                &digest,
+                &endpoint_digest(&rules).unwrap(),
+                true,
+                now + 60,
+                now + 60
+            )
+            .is_err()
+        );
+        g.set_config_value("__mcp_preapproval__:memory-recall", &rules.to_string())
+            .unwrap();
+        assert!(
+            !g.memory_hot_current(
+                Some("synthetic-attempt"),
+                "synthetic-connection",
+                &value,
+                now
+            )
+            .unwrap()
+        );
+        let actual = g.adapter.get_node(&key).unwrap().unwrap();
+        assert_eq!(
+            actual.data["memory_hot_restore_intent"]["attempt"],
+            "synthetic-attempt"
+        );
+        assert_eq!(
+            actual.data["memory_hot_restore_intent"]["state"],
+            "invalidated"
+        );
+        assert!(
+            g.acknowledge_memory_hot_restore(
+                "synthetic-attempt",
+                "synthetic-connection",
+                &digest,
+                &endpoint_digest(&rules).unwrap(),
+                true,
+                now,
+                now + 60
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn identical_endpoint_writer_before_ack_prevents_acceptance() {
+        let storage = crate::sqlite_storage::SqliteGraphStorage::open_in_memory().unwrap();
+        let g = GraphDomain::new(Arc::new(storage.adapter()));
+        let value = serde_json::json!({"preapproval_rules":[1,2,3,4,5],"tools":["synthetic"],"updated_at":1});
+        let rules = value["preapproval_rules"].clone();
+        g.set_config_value("__mcp_endpoint__:memory-recall", &value.to_string())
+            .unwrap();
+        g.set_config_value("__mcp_preapproval__:memory-recall", &rules.to_string())
+            .unwrap();
+        let key = GraphDomain::config_key("__mcp_endpoint__:memory-recall");
+        let mut node = g.adapter.get_node(&key).unwrap().unwrap();
+        let digest = endpoint_digest(&value).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        node.data["memory_hot_restore_intent"] = serde_json::json!({"attempt":"synthetic-attempt","connection":"synthetic-connection","after":digest,"rules":endpoint_digest(&rules).unwrap(),"expires":now+60,"state":"pending"});
+        g.adapter.upsert_node(&node).unwrap();
+
+        g.set_config_value("__mcp_endpoint__:memory-recall", &value.to_string())
+            .unwrap();
+        assert!(
+            g.acknowledge_memory_hot_restore(
+                "synthetic-attempt",
+                "synthetic-connection",
+                &digest,
+                &endpoint_digest(&rules).unwrap(),
+                true,
+                now,
+                now + 60
+            )
+            .is_err()
+        );
+        assert!(
+            !g.memory_hot_current(None, "synthetic-connection", &value, now)
+                .unwrap()
+        );
+    }
+}

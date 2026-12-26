@@ -1,3 +1,4 @@
+use std::time::Duration;
 mod auth;
 #[cfg(test)]
 mod dispatch_tests;
@@ -12,7 +13,7 @@ mod transform;
 
 use ansible_mesh_core::mcp_endpoint::McpEndpointConfig;
 use ansible_mesh_core::mcp_route::McpRouteRecord;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
 use auth::{AllotmentTracker, VaultHashCache, VaultResolver};
 use clap::Parser;
@@ -256,7 +257,123 @@ impl ListenerManager {
 
 // ── McpMembrane guest ─────────────────────────────────────────────────────────
 
+// A partially written request or abandoned reply must never flow into renew.
+// Dropping the outer future also runs this guard on cancellation.
+struct HotExchange<'a> {
+    client: &'a mut PhiloticClient,
+    outstanding: bool,
+}
+impl Drop for HotExchange<'_> {
+    fn drop(&mut self) {
+        if self.outstanding {
+            self.client.disconnect_after_cancelled_operation();
+        }
+    }
+}
+impl HotExchange<'_> {
+    async fn request(&mut self, req: IpcRequest) -> Result<IpcResponse> {
+        self.outstanding = true;
+        let reply = self.client.send_request(req).await?;
+        self.outstanding = false;
+        Ok(reply)
+    }
+}
+
+fn matches_hot_reply(
+    data: &serde_json::Value,
+    payload: &serde_json::Value,
+    challenge: uuid::Uuid,
+) -> bool {
+    data["accepted"] == true
+        && data["challenge"] == challenge.to_string()
+        && data["attempt_id"] == payload["attempt_id"]
+        && data["connection_id"] == payload["connection_id"]
+        && data["config_sha256"] == payload["after"]
+        && data["rules_sha256"] == payload["rules_sha256"]
+        && data["expires_at"] == payload["expires_at"]
+}
+
+async fn stage_and_report(
+    client: &mut PhiloticClient,
+    table: &routing::SharedEndpointTable,
+    generation: u64,
+    payload: &serde_json::Value,
+) -> Result<()> {
+    let mut channel = HotExchange {
+        client,
+        outstanding: false,
+    };
+    let expires = payload["expires_at"].as_u64().context("hot expiry")?;
+    let before = payload["before"].as_str().context("before")?;
+    let after = payload["after"].as_str().context("after")?;
+    let rules = payload["rules_sha256"].as_str().context("rules")?;
+    let connection_id = payload["connection_id"]
+        .as_str()
+        .context("connection")?
+        .parse()?;
+    let attempt_id = payload["attempt_id"].as_str().context("attempt")?.parse()?;
+    let next: McpEndpointConfig = serde_json::from_value(payload["config"].clone())?;
+    let challenge = uuid::Uuid::new_v4();
+    routing::publish_after_report(table, generation, next, before, after, expires, async {
+        let digest = ansible_mesh_core::domain::mcp_maintenance::endpoint_digest;
+        for (key, expected, hash) in [
+            ("__mcp_endpoint__:memory-recall", &payload["config"], after),
+            (
+                "__mcp_preapproval__:memory-recall",
+                &payload["config"]["preapproval_rules"],
+                rules,
+            ),
+        ] {
+            match channel
+                .request(IpcRequest::GetConfig { key: key.into() })
+                .await?
+            {
+                IpcResponse::ConfigData {
+                    key: actual,
+                    value_json: Some(raw),
+                } if actual == key => {
+                    let v: serde_json::Value = serde_json::from_str(&raw)?;
+                    anyhow::ensure!(&v == expected && digest(&v)? == hash, "hot drift");
+                }
+                IpcResponse::Standard { ok: false, .. } => anyhow::bail!("hot readback refused"),
+                _ => {
+                    channel.outstanding = true;
+                    anyhow::bail!("uncorrelated hot readback")
+                }
+            }
+        }
+        let report = IpcRequest::ReportMemoryToolsHot {
+            attempt_id,
+            connection_id,
+            challenge,
+            expires_at: expires,
+            config_sha256: after.into(),
+            rules_sha256: rules.into(),
+            staged: true,
+        };
+        match channel.request(report).await? {
+            IpcResponse::Standard {
+                ok: true,
+                corr_id,
+                data: Some(data),
+                ..
+            } if corr_id == "memory_hot_apply" && matches_hot_reply(&data, payload, challenge) => {
+                Ok(())
+            }
+            IpcResponse::Standard {
+                ok: false, corr_id, ..
+            } if corr_id == "memory_hot_apply" => anyhow::bail!("hot admission refused"),
+            _ => {
+                channel.outstanding = true;
+                anyhow::bail!("uncorrelated hot reply")
+            }
+        }
+    })
+    .await
+}
+
 struct McpMembrane {
+    pending_hot_restore: Option<(u64, serde_json::Value)>,
     lease_key_value: String,
     lease_epoch: Option<u64>,
     state: Arc<MembraneState>,
@@ -267,6 +384,7 @@ struct McpMembrane {
 impl McpMembrane {
     fn new(port: u16, guest_id: &str, state: Arc<MembraneState>) -> Self {
         Self {
+            pending_hot_restore: None,
             lease_key_value: guest_id.to_string(),
             lease_epoch: None,
             listener: ListenerManager::new(port, state.clone()),
@@ -287,6 +405,8 @@ impl MembraneGuest for McpMembrane {
     }
 
     async fn setup(&mut self, client: &mut PhiloticClient) -> Result<()> {
+        self.pending_hot_restore = None;
+        self.state.endpoint_table.write().await.retire_hot();
         // Acquire MCP membrane lease.
         let req = IpcRequest::AcquireMcpMembraneLease {
             lease_key: self.lease_key_value.clone(),
@@ -561,6 +681,15 @@ impl MembraneGuest for McpMembrane {
                 info!(agent_id, "agent routes revoked from hotel push");
                 Ok(true)
             }
+            "hot_restore_memory_tools" => {
+                // Renewal owns the serialized client. Defer application until
+                // it reads both authoritative rows immediately before apply.
+                if self.pending_hot_restore.is_some(){return Ok(false)}
+                if self.lease_key_value != "mcp-membrane-memory-recall" { return Ok(false); }
+                let generation = self.state.endpoint_table.read().await.generation();
+                self.pending_hot_restore = Some((generation,payload.clone()));
+                Ok(true)
+            }
             "update_native_preapprovals" => {
                 let config = payload
                     .get("config")
@@ -630,6 +759,14 @@ impl MembraneGuest for McpMembrane {
     }
 
     async fn renew(&mut self, client: &mut PhiloticClient) -> Result<LeaseRenewResult> {
+        if let Some((generation,payload)) = self.pending_hot_restore.take() {
+            let operation = stage_and_report(client, &self.state.endpoint_table, generation, &payload);
+            match tokio::time::timeout(Duration::from_secs(5), operation).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => warn!("hot restore withheld; explicit reconciliation required"),
+                Err(_) => anyhow::bail!("hot restore deadline; explicit reconciliation required"),
+            }
+        }
         let req = if let Some(epoch) = self.lease_epoch {
             IpcRequest::RenewMcpMembraneLease {
                 lease_key: self.lease_key_value.clone(),
@@ -663,6 +800,8 @@ impl MembraneGuest for McpMembrane {
     }
 
     async fn teardown(&mut self, client: &mut PhiloticClient) {
+        self.pending_hot_restore = None;
+        self.state.endpoint_table.write().await.retire_hot();
         let req = IpcRequest::ReleaseMcpMembraneLease {
             lease_key: self.lease_key_value.clone(),
         };
@@ -819,5 +958,32 @@ mod endpoint_status_replay_tests {
         assert_eq!(ceiling, Some(ansible_mesh_core::ExposureTier::Local));
         let (config, _) = endpoint_status_replay(&json!({"active": null, "config": {"bad": true}}));
         assert!(config.is_none());
+    }
+}
+
+#[cfg(test)]
+mod hot_reply_tests {
+    use super::*;
+    #[test]
+    fn wrong_attempt_connection_challenge_expiry_or_digest_cannot_release() {
+        let challenge = uuid::Uuid::new_v4();
+        let payload = serde_json::json!({"attempt_id":"a","connection_id":"c","after":"d",
+            "rules_sha256":"r","expires_at":10});
+        let receipt = serde_json::json!({"attempt_id":"a","connection_id":"c","challenge":challenge,
+            "config_sha256":"d","rules_sha256":"r","expires_at":10,"accepted":true});
+        assert!(matches_hot_reply(&receipt, &payload, challenge));
+        for key in [
+            "attempt_id",
+            "connection_id",
+            "challenge",
+            "config_sha256",
+            "rules_sha256",
+            "expires_at",
+            "accepted",
+        ] {
+            let mut other = receipt.clone();
+            other[key] = serde_json::Value::Null;
+            assert!(!matches_hot_reply(&other, &payload, challenge));
+        }
     }
 }

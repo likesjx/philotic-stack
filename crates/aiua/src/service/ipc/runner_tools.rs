@@ -355,6 +355,9 @@ impl IpcServer {
                 .get_config_value(&format!("__mcp_endpoint__:{endpoint_id}"))?
                 .ok_or_else(|| anyhow::anyhow!("endpoint unavailable"))?,
         )?;
+        if endpoint_id == "memory-recall" && matches!(exposed_name, "muninn.remember_claude" | "muninn.remember_personal") {
+            anyhow::ensure!(graph.memory_hot_current(None, &membrane_conn.to_string(), &serde_json::to_value(&config)?, unix_ts())?, "restore intent no longer current");
+        }
         let spec = config
             .tools
             .iter()
@@ -621,6 +624,9 @@ impl IpcServer {
                             && !entry.tx.is_closed())),
                 "runner replaced before admission"
             );
+            if endpoint_id == "memory-recall" && matches!(exposed_name, "muninn.remember_claude" | "muninn.remember_personal") {
+                anyhow::ensure!(graph.memory_hot_current(None, &conn_id.to_string(), &serde_json::to_value(&config)?, unix_ts())?, "restore intent no longer current");
+            }
             runner
                 .tx
                 .send(IpcResponse::InboundTask {

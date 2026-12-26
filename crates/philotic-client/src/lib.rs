@@ -975,6 +975,18 @@ impl std::fmt::Debug for OAuthBearer {
     }
 }
 
+/// Exact local maintenance input. Payload is never Debug-logged.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HotMemoryRestoreRequest {
+    pub expected_config_sha256: String, pub expected_rules_sha256: String,
+    pub reviewed_backup_json: String, pub attempt_id: Uuid,
+    pub approval_reference: String, pub expires_at: u64, pub reconcile: bool,
+}
+impl std::fmt::Debug for HotMemoryRestoreRequest {
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result {
+        f.debug_struct("HotMemoryRestoreRequest").field("attempt_id",&self.attempt_id).finish_non_exhaustive()
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "operation", content = "payload")]
 #[serde(rename_all = "snake_case")]
@@ -1974,6 +1986,8 @@ pub enum IpcRequest {
     },
     /// Local operator-only finite native approval extension. Compare-and-swap
     /// complete endpoint identity; never provisions or restarts a guest.
+    ReportMemoryToolsHot { attempt_id:Uuid, connection_id:Uuid, challenge:Uuid, expires_at:u64, config_sha256:String, rules_sha256:String, staged:bool },
+    RestoreMemoryToolsHot(HotMemoryRestoreRequest),
     ExtendNativeMcpPreapprovals {
         endpoint_id: String,
         expected_config_sha256: String,
@@ -6127,5 +6141,20 @@ mod oauth_bearer_tests {
                 .get("oauth_token")
                 .is_none()
         );
+    }
+}
+
+impl PhiloticClient {
+    /// One explicit maintenance attempt/reconcile. Persistence/queue ACK never
+    /// claims membrane effective state. Any ambiguous response disconnects.
+    pub async fn restore_memory_tools_hot(&mut self,request:HotMemoryRestoreRequest)->anyhow::Result<serde_json::Value> {
+        let attempt=request.attempt_id;
+        let response=tokio::time::timeout(std::time::Duration::from_secs(5),self.send_request_with_timeout(IpcRequest::RestoreMemoryToolsHot(request),std::time::Duration::from_secs(5))).await;
+        if let Ok(Ok(IpcResponse::Standard{ok:true,corr_id,data:Some(data),..}))=response {
+            if corr_id=="memory_hot_restore" && data["attempt_id"]==serde_json::json!(attempt) && data["persisted"]==true && data["lifecycle_changed"]==false && data["effective_state_verified"].is_boolean() {
+                return Ok(data);
+            }
+        }
+        self.disconnect();anyhow::bail!("hot restore ambiguous/refused; read back intent, never blind replay")
     }
 }

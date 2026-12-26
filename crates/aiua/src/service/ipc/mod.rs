@@ -1,3 +1,4 @@
+mod hot_restore;
 pub(crate) mod protected_disposable;
 use super::golgi::{GOLGI_SINK_ROLE, PendingPipelineRegistry};
 use super::lease_handlers::LoggingSubagentLeaseObserver;
@@ -2430,6 +2431,7 @@ impl IpcServer {
             return adapter.serve(stream, graph).await;
         }
         let conn_id = Uuid::new_v4();
+        let _hot_peer_guard=hot_restore::PeerGuard::capture(conn_id,&stream);
         let (mut reader, mut writer) = stream.into_split();
         let (raw_outbound_tx, mut outbound_rx) = mpsc::unbounded_channel::<IpcResponse>();
         let outbound_tx = CountedSender::new(
@@ -8127,6 +8129,150 @@ impl IpcServer {
                         "effective_state_verified": false,
                     })),
                 )
+            }
+
+            IpcRequest::ReportMemoryToolsHot {
+                attempt_id,
+                connection_id,
+                challenge,
+                expires_at,
+                config_sha256,
+                rules_sha256,
+                staged,
+            } => {
+                let deny =
+                    || IpcResponse::error("memory_hot_apply", "HOLD", "restore report not current");
+                let guest = "mcp-membrane-memory-recall";
+                if !staged
+                    || challenge.is_nil()
+                    || attempt_id.is_nil()
+                    || connection_id != conn_id
+                    || !hot_restore::membrane_peer(conn_id)
+                    || !current_identity
+                        .as_ref()
+                        .is_some_and(|i| i.guest_id == guest && i.role == "mcp-membrane")
+                {
+                    return deny();
+                }
+                let current = |registry: &HashMap<String, Vec<RoleSubscriber>>| {
+                    let mut members = registry
+                        .get("mcp-membrane")
+                        .into_iter()
+                        .flatten()
+                        .filter(|s| s.guest_id == guest);
+                    members
+                        .next()
+                        .is_some_and(|s| s.conn_id == conn_id && !s.tx.is_closed())
+                        && members.next().is_none()
+                };
+                if !current(&*inboxes.lock().await) {
+                    return deny();
+                }
+                // No registry guard over storage or an await. Recheck the live
+                // connection after CAS. A lost reply cannot prove installation.
+                let Ok(clock) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                else {
+                    return deny();
+                };
+                let attempt = attempt_id.to_string();
+                let connection = conn_id.to_string();
+                if graph
+                    .acknowledge_memory_hot_restore(
+                        &attempt,
+                        &connection,
+                        &config_sha256,
+                        &rules_sha256,
+                        true,
+                        clock.as_secs(),
+                        expires_at,
+                    )
+                    .is_err()
+                {
+                    return deny();
+                }
+                let lease_ok = mcp_membrane_leases
+                    .lock()
+                    .await
+                    .active_leases_for_connection(conn_id)
+                    .iter()
+                    .any(|l| l.lease_scope == guest && l.is_active() && l.lease_expires_at > unix_ts());
+                let Ok(clock) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                else {
+                    return deny();
+                };
+                let now = clock.as_secs();
+                if now >= expires_at || !lease_ok {
+                    return deny();
+                }
+                let Some(config) = graph
+                    .get_config_value("__mcp_endpoint__:memory-recall")
+                    .ok()
+                    .flatten()
+                    .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                else {
+                    return deny();
+                };
+                if !graph
+                    .memory_hot_current(Some(&attempt), &connection, &config, now)
+                    .unwrap_or(false)
+                {
+                    return deny();
+                }
+                let members = inboxes.lock().await;
+                if !current(&*members) || unix_ts() >= expires_at {
+                    return deny();
+                }
+                IpcResponse::success(
+                    "memory_hot_apply",
+                    Some(serde_json::json!({
+                        "attempt_id":attempt_id,"connection_id":conn_id,"challenge":challenge,
+                        "expires_at":expires_at,"config_sha256":config_sha256,"rules_sha256":rules_sha256,
+                        "accepted":true
+                    })),
+                )
+            }
+            IpcRequest::RestoreMemoryToolsHot(request) => {
+                let hot_approval=match hot_restore::authorize(conn_id,current_identity,&request){Ok(a)=>a,Err(_)=>return IpcResponse::error("memory_hot_restore","FORBIDDEN","protected approval and exact kernel principal required")};
+                let philotic_client::HotMemoryRestoreRequest {expected_config_sha256,expected_rules_sha256,reviewed_backup_json,attempt_id,approval_reference,expires_at,reconcile}=request;
+                if reviewed_backup_json.len()>1048576 {return IpcResponse::error("memory_hot_restore","REFUSED","input bound");}
+                let owner="agent-beacon-01";
+                if !current_identity.as_ref().is_some_and(|i|i.role=="operator" && i.guest_id.strip_prefix("agent-beacon-01:priti-memory-save-restore-").is_some_and(|s|!s.is_empty())) {
+                    return IpcResponse::error("memory_hot_restore","FORBIDDEN","owner-prefixed local operator required");
+                }
+                // Bind exactly one already connected membrane; no role fallback,
+                // guest record, spawn, listener reconcile or materializer call.
+                let connection={
+                    let guard=inboxes.lock().await;
+                    let matches:Vec<_>=guard.get("mcp-membrane").into_iter().flatten().filter(|s|s.guest_id=="mcp-membrane-memory-recall" && !s.tx.is_closed()).collect();
+                    if matches.len()!=1 || matches[0].tx.backlog()!=0 {
+                        return IpcResponse::error("memory_hot_restore","HOLD","single idle current membrane connection required");
+                    }
+                    if hot_approval.membrane(matches[0].conn_id).is_err(){return IpcResponse::error("memory_hot_restore","FORBIDDEN","membrane principal drift");}
+                    matches[0].conn_id
+                }; // no SQLite transaction under the registry mutex
+                let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
+                let result=graph.restore_memory_tools_hot(owner,&expected_config_sha256,&expected_rules_sha256,hot_approval.before(),&reviewed_backup_json,&attempt_id.to_string(),&connection.to_string(),&approval_reference,now,expires_at,reconcile);
+                match result {
+                    Err(_)=>IpcResponse::error("memory_hot_restore","PRECONDITION_FAILED","inspect current digest and intent; never blind replay"),
+                    Ok((digest,original_before,config))=>{
+                        let before=graph.get_config_value("__mcp_endpoint__:memory-recall").ok().flatten().and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok());
+                        if !before.as_ref().is_some_and(|v|ansible_mesh_core::domain::mcp_maintenance::endpoint_digest(v).ok().as_deref()==Some(digest.as_str())) {
+                            return IpcResponse::error("memory_hot_restore","PERSISTED_DRIFT","no push; reconcile intent");
+                        }
+                        let rule_now=graph.get_config_value("__mcp_preapproval__:memory-recall").ok().flatten().and_then(|s|serde_json::from_str::<serde_json::Value>(&s).ok());
+                        if !rule_now.as_ref().is_some_and(|v|ansible_mesh_core::domain::mcp_maintenance::endpoint_digest(v).ok().as_deref()==Some(expected_rules_sha256.as_str())) {return IpcResponse::error("memory_hot_restore","PERSISTED_RULE_DRIFT","no push");}
+                        let guard=inboxes.lock().await;
+                        let matches:Vec<_>=guard.get("mcp-membrane").into_iter().flatten().filter(|s|s.guest_id=="mcp-membrane-memory-recall" && !s.tx.is_closed()).collect();
+                        if matches.len()!=1 || matches[0].conn_id!=connection || matches[0].tx.backlog()!=0 {
+                            return IpcResponse::error("memory_hot_restore","PERSISTED_CONNECTION_CHANGED","no push; reconcile original attempt");
+                        }
+                        let subscriber=matches[0];
+                        // Only an explicit reconcile may repeat delivery. An ACK can be lost.
+                        let task=serde_json::json!({"action":"hot_restore_memory_tools","connection_id":connection,"before":original_before,"after":digest,"rules_sha256":expected_rules_sha256,"expires_at":expires_at,"attempt_id":attempt_id,"config":config});
+                        let queued={subscriber.tx.send(IpcResponse::InboundTask{source_node:local_node_id.to_string(),task_id:attempt_id,task_json:task.to_string()}).is_ok()};
+                        IpcResponse::success("memory_hot_restore",Some(serde_json::json!({"attempt_id":attempt_id,"connection_id":subscriber.conn_id,"persisted":true,"config_sha256":digest,"push_enqueued":queued,"effective_state_verified":false,"lifecycle_changed":false})))
+                    }
+                }
             }
 
             IpcRequest::ExtendNativeMcpPreapprovals {

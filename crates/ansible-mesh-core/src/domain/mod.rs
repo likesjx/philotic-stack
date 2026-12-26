@@ -1729,6 +1729,7 @@ impl GraphDomain {
 
     /// Store an arbitrary JSON config value by key.
     pub fn set_config_value(&self, key: &str, value_json: &str) -> Result<()> {
+        if self.preserve_hot_intent_on_config_write(key,value_json)?.is_some(){return Ok(())}
         self.adapter.upsert_node(&GraphNode {
             node_key: Self::config_key(key),
             kind: NODE_KIND_CONFIG.to_string(),
