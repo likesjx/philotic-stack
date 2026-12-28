@@ -77,7 +77,7 @@ fn fixture() -> Option<Fixture> {
 
 fn trust(scope: &str) -> Value {
     json!({"scheme": "oauth_resource", "issuer": "https://jaredlikes.com",
-        "resource": "https://mcp.jaredlikes.com/intelligraph/mcp", "scope": scope,
+        "resource": "https://mcp.jaredlikes.com/intelgraph/mcp", "scope": scope,
         "client_id": CLIENT, "subject_ref": SUBJECT, "expires_at": NOW + 60})
 }
 

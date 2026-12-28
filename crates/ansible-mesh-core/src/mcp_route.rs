@@ -138,7 +138,7 @@ pub struct McpOAuthResource {
     /// Issuer origin, `https://host` with no path or trailing slash.
     pub issuer: String,
     /// Exact resource indicator and token audience, e.g.
-    /// `https://mcp.example/intelligraph/mcp`.
+    /// `https://mcp.example/intelgraph/mcp`.
     pub resource: String,
     /// The one scope a token must carry for this binding.
     pub scope: String,
@@ -415,8 +415,8 @@ mod tests {
     fn oauth_binding() -> McpOAuthResource {
         McpOAuthResource {
             issuer: "https://issuer.example".into(),
-            resource: "https://mcp.example/intelligraph/mcp".into(),
-            scope: "intelligraph:task.read".into(),
+            resource: "https://mcp.example/intelgraph/mcp".into(),
+            scope: "ig:task.read".into(),
             allowed_clients: vec!["claude".into()],
             allowed_subjects: vec!["owner".into()],
             client_agents: Default::default(),
@@ -511,8 +511,8 @@ mod tests {
             iss: "https://issuer.example".into(),
             sub: "owner".into(),
             client_id: "claude".into(),
-            aud: "https://mcp.example/intelligraph/mcp".into(),
-            scope: vec!["intelligraph:task.read".into()],
+            aud: "https://mcp.example/intelgraph/mcp".into(),
+            scope: vec!["ig:task.read".into()],
             iat: 100,
             exp: 400,
             grant_version: Some("0:1".into()),
@@ -524,7 +524,7 @@ mod tests {
         let scheme = McpAuthScheme::OAuthResource(oauth_binding());
         let wire = serde_json::to_value(&scheme).unwrap();
         assert_eq!(wire["scheme"], "oauth_resource");
-        assert_eq!(wire["resource"], "https://mcp.example/intelligraph/mcp");
+        assert_eq!(wire["resource"], "https://mcp.example/intelgraph/mcp");
         round_trip(&scheme);
     }
 
@@ -547,7 +547,7 @@ mod tests {
         let cases: Vec<PrincipalEdit> = vec![
             Box::new(|p| p.iss = "https://evil.example".into()),
             Box::new(|p| p.aud = "https://mcp.example/memory/mcp".into()),
-            Box::new(|p| p.aud = "https://mcp.example/intelligraph/mcp/".into()),
+            Box::new(|p| p.aud = "https://mcp.example/intelgraph/mcp/".into()),
             Box::new(|p| p.aud = "https://mcp.example/mcp".into()),
             Box::new(|p| p.client_id = "chatgpt".into()),
             Box::new(|p| p.sub = "stranger".into()),
@@ -578,7 +578,7 @@ mod tests {
             Box::new(|b| b.issuer = "https://issuer.example/".into()),
             Box::new(|b| b.issuer = "https://issuer.example/path".into()),
             Box::new(|b| b.resource = "https://mcp.example".into()),
-            Box::new(|b| b.resource = "https://mcp.example/intelligraph/mcp/".into()),
+            Box::new(|b| b.resource = "https://mcp.example/intelgraph/mcp/".into()),
             Box::new(|b| b.resource = "https://mcp.example/a/../mcp".into()),
             Box::new(|b| b.resource = "https://mcp.example/mcp?x=1".into()),
             Box::new(|b| b.scope = "a b".into()),

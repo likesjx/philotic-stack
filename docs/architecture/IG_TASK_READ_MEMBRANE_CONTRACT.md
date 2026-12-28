@@ -40,11 +40,11 @@ proxy to the full IG MCP.
 
 | Item | Value |
 |---|---|
-| Path | `/intelligraph/mcp` on `mcp.jaredlikes.com` |
-| Resource / audience (`aud`) | exactly `https://mcp.jaredlikes.com/intelligraph/mcp` |
-| Protected-resource metadata | `/.well-known/oauth-protected-resource/intelligraph/mcp` |
+| Path | `/intelgraph/mcp` on `mcp.jaredlikes.com` |
+| Resource / audience (`aud`) | exactly `https://mcp.jaredlikes.com/intelgraph/mcp` |
+| Protected-resource metadata | `/.well-known/oauth-protected-resource/intelgraph/mcp` |
 | `authorization_servers` | the issuer Priti's side names (same issuer as Memory, separate resource) |
-| `scopes_supported` | `["intelligraph:task.read"]` (proposed name; Priti confirms) |
+| `scopes_supported` | `["ig:task.read"]` |
 | `bearer_methods_supported` | `["header"]` |
 
 Rules:
@@ -53,7 +53,7 @@ Rules:
   `/agent/mcp`, `/memory/mcp`, `/native-memory/mcp`, `/personal/mcp` and any
   prefix, suffix or trailing-slash variant are rejected.
 - A token carrying `native-memory:*` scopes is not accepted here, and an
-  `intelligraph:*` token is not accepted on `/memory/mcp`. Resources do not
+  `ig:*` token is not accepted on `/memory/mcp`. Resources do not
   share grants.
 - `tools/list` on this resource returns exactly one tool, `ig.task.read`, or
   an empty list if the descriptor is not enrolled. It never lists `life.*`,
@@ -109,8 +109,8 @@ After introspection succeeds the Membrane builds:
   "iss": "<issuer>",
   "sub": "<subject>",
   "client_id": "<client>",
-  "aud": "https://mcp.jaredlikes.com/intelligraph/mcp",
-  "scope": ["intelligraph:task.read"],
+  "aud": "https://mcp.jaredlikes.com/intelgraph/mcp",
+  "scope": ["ig:task.read"],
   "exp": 1765200000,
   "grant_version": "<issuer grant/version id if introspection returns one>"
 }
@@ -203,7 +203,7 @@ Each names who owns the change.
    the projection always runs. Owner: Membrane.
 7. **Resource metadata is native-memory only.** The well-known handler
    returns native-memory scopes for every suffix. It needs per-resource
-   metadata so `/intelligraph/mcp` advertises only `intelligraph:task.read`.
+   metadata so `/intelgraph/mcp` advertises only `ig:task.read`.
    Owner: Membrane.
 
 ## 8. Telemetry
