@@ -1,0 +1,6 @@
+interface:
+  display_name: "Philotic Google Cloud Build"
+  short_description: "Review build readiness, custody, costs and closure"
+  default_prompt: "Use $philotic-google-cloud-build to assess the exact build approval and retained evidence, then report readiness and closeout gaps."
+policy:
+  allow_implicit_invocation: true
